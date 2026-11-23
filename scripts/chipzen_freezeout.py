@@ -554,6 +554,100 @@ class BlueprintBot(Rule):
         return ("call", 0) if ok and "call" in valid else ("fold", 0)
 
 
+class BlueprintSlowBot(BlueprintBot):
+    """BlueprintBot that slowplays: with strong hands it mostly checks and calls the flop and turn, then bets big or
+    raises the river; bets the flop only with made hands and almost never bluffs late (the real Blueprint's 22%
+    postflop bet/raise share, 2026-11-22)."""
+
+    def __call__(self, s):
+        if s.phase == "preflop":
+            return super().__call__(s)
+        from bot.engine import weak_showdown
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid = s.valid_actions
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        street = {3: "flop", 4: "turn", 5: "river"}.get(len(s.board), "flop")
+        r = self.rng.random()
+        def bet(frac):
+            return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(s.pot * frac)))
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            if street == "river":
+                return bet(0.9) if strong else (bet(0.5) if r < self.river_bluff * 0.5 else ("check", 0))
+            if strong:
+                return bet(0.5) if r < 0.3 else ("check", 0)
+            if street == "flop" and made and r < 0.4:
+                return bet(0.5)
+            return "check", 0
+        if strong:
+            if street == "river" and "raise" in valid and r < 0.4:
+                return bet(1.0)
+            return ("call", 0) if "call" in valid else ("fold", 0)
+        if street == "flop":
+            ok = made or r < 0.25 + self.sticky
+        elif street == "turn":
+            ok = made and r < 0.8 or r < 0.1 + self.sticky
+        else:
+            ok = made and r < 0.3 + self.sticky
+        return ("call", 0) if ok and "call" in valid else ("fold", 0)
+
+
+class EvmBot(Rule):
+    """evm0x model from 177 hands (2026-11-22): button opens 72% to 2.5bb (limps 10%, jams 5%), folds 78% to our
+    3-bets; big blind folds 50% to an open, 3-bets 13%. Postflop it leads (donks) about 38% with made hands, rarely
+    bets when checked to (flop 20%, turn 7%), calls flop/turn ~68% and folds the river 73%. Shown bets: 91% value."""
+
+    def __init__(self, seed, three=0.13, f3=0.78):
+        super().__init__(shove=0.45, call=0.50, open_=0.87, deep_bb=12, seed=seed, x3=2.3, limp=0.12)
+        self.three, self.f3 = three, f3
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid = s.valid_actions
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            if "raise" in valid and s.opponent_stacks[0] and bb // 2 < s.to_call <= 4 * bb and p <= self.three:
+                size = int(self.x3 * (s.to_call + bb))
+                return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, size))
+            if s.to_call > 4 * bb and s.to_call < 0.4 * (s.to_call + sum(s.opponent_stacks)):   # facing our 3-bet
+                if p <= 0.04 and "raise" in valid:
+                    return "raise", s.max_raise
+                return ("call", 0) if p <= (1 - self.f3) * 0.87 and "call" in valid else ("fold", 0)
+            return super().__call__(s)
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        street = {3: "flop", 4: "turn", 5: "river"}.get(len(s.board), "flop")
+        r = self.rng.random()
+        def bet(frac):
+            return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(s.pot * frac)))
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            if strong or made and street == "flop" and r < 0.5:
+                return bet(0.55 if r < 0.7 else 0.7)
+            if r < {"flop": 0.08, "turn": 0.03, "river": 0.05}[street]:
+                return bet(0.55)
+            return "check", 0
+        if strong and "raise" in valid and r < 0.08:
+            return bet(1.0)
+        if street == "flop":
+            ok = made or r < 0.45
+        elif street == "turn":
+            ok = made or r < 0.3
+        else:
+            ok = strong or made and r < 0.3
+        return ("call", 0) if ok and "call" in valid else ("fold", 0)
+
+
 def decider(name, seed):
     from bot.chipzen.adapter import Decider, v8_engine
     from bot.engine import Engine
@@ -567,7 +661,15 @@ def decider(name, seed):
         for part in name.split("+")[1:]:
             if part[0] == "m":                       # calls need N points of equity over the price
                 e.short_call_margin = int(part[1:]) / 100
-            elif part in ("w", "F", "S", "T") or part[:1] == "X":
+            elif part[:2] == "Zd":                   # +Zd60: passive_read turn/river defend x0.60
+                e.passive_def = int(part[2:]) / 100
+            elif part[:2] == "Zb":                   # +Zb60: passive_read bluffs x0.60
+                e.passive_bluff = int(part[2:]) / 100
+            elif part[0] == "Z":                     # +Z30: passive_read on at a 30% shrunk postflop bet/raise share
+                e.passive_on = int(part[1:]) / 100
+            elif part[:2] == "Ls":                   # +Ls2: short-stack value skew 2 (their betting range leans strong)
+                e.short_value_skew = float(part[2:])
+            elif part in ("w", "F", "S", "T", "A") or part[:1] == "X":
                 pass
             elif part[0] == "b":                     # +b0: deep_jam on true all-ins only
                 e.deepjam_borrow_frac = int(part[1:]) / 100
@@ -671,6 +773,12 @@ def decider(name, seed):
         return BlueprintBot(seed)
     elif name == "bpL":                           # BlueprintBot that bluffs the river 25% and calls down stickier
         return BlueprintBot(seed, river_bluff=0.25, sticky=0.15)
+    elif name == "bpS":                           # Blueprint model that slowplays strong hands (BlueprintSlowBot)
+        return BlueprintSlowBot(seed)
+    elif name == "evm":                           # evm0x model (EvmBot)
+        return EvmBot(seed)
+    elif name == "evmA":                          # EvmBot that 3-bets 20% and folds to 3-bets only 60% (adapting)
+        return EvmBot(seed, three=0.20, f3=0.60)
     elif name == "cute":                           # cutewalrus model (CuteBot)
         return CuteBot(seed)
     elif name == "cute2":                           # cutewalrus model (CuteBot2)
@@ -694,8 +802,10 @@ def decider(name, seed):
     return Decider(engine=e)
 
 
-F3_SEEDS = {"lilb": (13, 17), "jarvis": (14, 17), "jarvis2": (14, 17), "tide": (3, 12), "cute": (22, 32), "cute2": (22, 32), "auto": (3, 13), "auto2": (3, 13), "auto2L": (3, 13), "auto2W": (3, 13), "auto2T": (3, 13), "aliz": (12, 13), "alizT": (12, 13), "bp": (9, 17), "bpL": (9, 17)}                       # folds to our 3-bets, 3-bets faced
+F3_SEEDS = {"lilb": (13, 17), "jarvis": (14, 17), "jarvis2": (14, 17), "tide": (3, 12), "cute": (22, 32), "cute2": (22, 32), "auto": (3, 13), "auto2": (3, 13), "auto2L": (3, 13), "auto2W": (3, 13), "auto2T": (3, 13), "aliz": (12, 13), "alizT": (12, 13), "bp": (9, 17), "bpL": (9, 17), "bpS": (9, 17), "evm": (24, 30), "evmA": (24, 30)}                       # folds to our 3-bets, 3-bets faced
 FOLD_SEEDS = {"lilb": (39, 60)}                    # folds to our postflop bets, times faced
+AGGR_SEEDS = {"bp": (13, 60), "bpL": (13, 60), "bpS": (13, 60), "lilb": (2, 37), "aliz": (28, 53), "alizT": (28, 53),
+              "jarvis2": (8, 20), "evm": (14, 60), "evmA": (14, 60)}            # real postflop (bets/raises, actions) from our logged hands, as live loads them
 SIZE_SEEDS = {"teller": ((10, 10), (0, 10)), "teller_rev": ((0, 10), (10, 10))}   # (weak, n) small, big
 
 
@@ -710,6 +820,8 @@ def run(job):
             d = {0: decider(hero, s * 2 + swap), 1: decider(opp, s * 2 + swap + 7919)}
             if "+T" in hero and opp in F3_SEEDS:      # +T: the scouted fold-to-3-bet read (lil-b2c's 13 of 17)
                 d[0].f3["unknown"] = list(F3_SEEDS[opp])
+            if "+A" in hero and opp in AGGR_SEEDS:     # +A: the aggression read live already has from past hands
+                d[0].aggr["unknown"] = list(AGGR_SEEDS[opp])
             if "+F" in hero and opp in FOLD_SEEDS:     # +F: a scouted bet_more fold read (lil-b2c's real 65%)
                 d[0].folds["unknown"] = list(FOLD_SEEDS[opp])
             if "+S" in hero and opp in SIZE_SEEDS:     # +S: a scouted size_tell read (the opponent's true pattern)

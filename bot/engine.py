@@ -202,6 +202,19 @@ def size_weights(x, sizes, translate=True):
 
 # ----------------------------------------------------------------------------- the engine
 
+
+def _skew_to_value(rng, board, k):
+    """Opt-in (Engine.short_value_skew): reweight a (c1, c2, w) range by each combo's strength rank on the current
+    board raised to k, so a bettor's range leans toward the hands that are already strong."""
+    import eval7
+    b = list(board)
+    vals = [eval7.evaluate([c1, c2] + b) for c1, c2, _ in rng]
+    if len(vals) < 2:
+        return rng
+    order = np.argsort(np.argsort(vals))
+    rank = (order + 1) / len(vals)
+    return [(c1, c2, w * float(r) ** k) for (c1, c2, w), r in zip(rng, rank)]
+
 class Engine:
     def __init__(self, policy_dir=None, flops_dir=FLOPS, use_solver_flops=True, translate=True, seed=None,
                  defend_keep=None, river_lead=None, pot_odds=False, exact_policy_path=None,
@@ -329,6 +342,11 @@ class Engine:
         self.wide3_eq, self.wide3_min_eq = WIDE3_4BET_EQ, WIDE3_MIN_4BET_EQ
         self.wide3_min_ratio = WIDE3_MIN_RATIO
         self.wide3_real = WIDE3_REAL
+        self.short_value_skew = 0.0           # short-stack mode facing a bet: weight their range toward hands that are
+        #                                       already strong on this board (weight x rank**skew; 0 = as before)
+        # passive_read (opt-in, 0 = off): an opponent whose shrunk postflop bet/raise share is at most passive_on (over
+        # PASSIVE_MIN_N actions) bets late mostly for value and calls down: turn/river defend x passive_def, bluffs x passive_bluff.
+        self.passive_on, self.passive_def, self.passive_bluff = 0.0, 0.6, 0.6
         self.short_call_margin = 0.0          # short-stack mode: call only with equity >= price + this (0 = as before)
         self._depth_pots, self._solver_opts = {}, {}
         self.policy_overrides = {pot: Path(path) for pot, path in (policy_overrides or {}).items()}
@@ -1301,6 +1319,8 @@ class Engine:
                                      self.size_value, self._bluffs(), self.strict)
         if self.low_spr == "ev":
             return self._low_spr_ev(d, hero, hole, board, st, rng)
+        if self.short_value_skew > 0 and st.facing(hero) > EPS and len(board) >= 3:
+            rng = _skew_to_value(rng, board, self.short_value_skew)
         eq = potodds.equity(list(hole), list(board), rng)
         b = st.facing(hero)
         all_in = st.inp[hero] + st.left(hero)
@@ -1381,17 +1401,32 @@ class Engine:
         if "defend_street" in exploit:
             self.exploit["defend_street"] = {k: float(v) for k, v in exploit["defend_street"].items()}
 
+    def _passive(self):
+        """passive_read: True when the opponent's shrunk postflop bet/raise share is at most passive_on."""
+        if self.passive_on <= 0:
+            return False
+        k, n = self.opp_aggr
+        if n < PASSIVE_MIN_N:
+            return False
+        return (k + AGGRO_PRIOR * AGGRO_WEIGHT) / (n + AGGRO_WEIGHT) <= self.passive_on
+
     def _defend(self, street):
         """The defend scale on this street (1 flop .. 3 river): per street when the read has it (experiment 50),
-        else the pooled scale."""
+        else the pooled scale. passive_read scales the turn and river down against a passive opponent."""
         by_street = self.exploit.get("defend_street")
         if by_street is None or street < 1:
-            return self.exploit["defend"]
-        return by_street.get(("flop", "turn", "river")[street - 1], 1.0)
+            d = self.exploit["defend"]
+        else:
+            d = by_street.get(("flop", "turn", "river")[street - 1], 1.0)
+        if street >= 2 and self._passive():
+            d *= self.passive_def
+        return d
 
     def _exploit(self, probs, kind, bkt, notes, faced=0.0, street=0):
         """Scale bluffs by how often the opponent folds, and calling down by how often they bet (on this street)."""
         b, d = self.exploit["bluff"], self._defend(street)
+        if street >= 1 and self._passive():
+            b *= self.passive_bluff
         mm = getattr(self, "minmax", None)
         if mm and kind in ("btn_vs_check", "bb_first") and 1 <= street <= 3:
             i = street - 1
@@ -1659,6 +1694,7 @@ SIZE_ACT = 0.25                 # act only when the scale for this bet size is a
 SIZE_CAP = 20                   # per size bucket: a sliding read, recent showdowns count
 DEEPJAM_BORROW_FRAC = 0.75     # a node borrowed from a tree this much shallower than the stack counts as a jam node
 AGGRO_PRIOR, AGGRO_WEIGHT, AGGRO_MIN_N = 0.35, 20.0, 10   # aggro_defend: prior bet share, its weight, min actions
+PASSIVE_MIN_N = 30              # passive_read: postflop actions seen before it can act
 BETMORE_PRIOR, BETMORE_WEIGHT, BETMORE_MIN_N = 0.45, 10.0, 8   # bet_more: prior fold share, its weight, min spots
 BETMORE_ON = 0.55               # bet_more: act from this shrunk fold share to our postflop bets
 BETMORE_BASE = 0.45             # the fold share the trained bluff frequencies are roughly balanced for

@@ -372,7 +372,9 @@ TUNE_RANGES = {"light3_on": (0.5, 0.95), "betmore_on": (0.4, 0.9), "betmore_max"
                "mm_vf": (0.0, 2.0), "mm_vt": (0.0, 2.0), "mm_vr": (0.0, 3.0), "mm_bf": (0.0, 2.0), "mm_bt": (0.0, 2.0), "mm_br": (0.0, 3.0),
                "mm_xf": (0.5, 2.0), "mm_xt": (0.5, 2.0), "mm_xr": (0.5, 2.0),
                # the engine's postflop exploit scales (Engine.exploit): bluff share x, and fold -> call moved per street
-               "x_bluff": (0.5, 1.5), "x_def_flop": (0.7, 3.0), "x_def_turn": (0.7, 3.0), "x_def_river": (0.7, 3.0)}
+               "x_bluff": (0.5, 1.5), "x_def_flop": (0.7, 3.0), "x_def_turn": (0.7, 3.0), "x_def_river": (0.7, 3.0),
+               # passive_read (Engine.passive_on / passive_def / passive_bluff), opt-in per opponent
+               "passive_on": (0.0, 0.5), "passive_def": (0.3, 1.0), "passive_bluff": (0.2, 1.0)}
 EXPLOIT_TUNE = {"x_def_flop": "flop", "x_def_turn": "turn", "x_def_river": "river"}
 
 
