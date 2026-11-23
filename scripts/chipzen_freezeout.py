@@ -502,6 +502,58 @@ class AlizBot(Rule):
         return ("call", 0) if ok and "call" in valid else ("fold", 0)
 
 
+class BlueprintBot(Rule):
+    """Blueprint model from 3 matches (143 hands, 2026-11-22): button limps ~42% of its opens and raises to 2bb,
+    big blind folds 56% to an open and 3-bets ~15% at 3x. Postflop passive and value-heavy: bets about half its flops,
+    rarely bluffs turn/river, calls flop and turn about half the time, folds the river 64%, big river bets are value."""
+
+    def __init__(self, seed, river_bluff=0.10, sticky=0.0):
+        super().__init__(shove=0.45, call=0.44, open_=0.87, deep_bb=12, seed=seed, x3=3.0, limp=0.42)
+        self.three, self.river_bluff, self.sticky = 0.15, river_bluff, sticky
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid = s.valid_actions
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            if "raise" in valid and s.opponent_stacks[0] and bb // 2 < s.to_call <= 4 * bb and p <= self.three:
+                size = int(self.x3 * (s.to_call + bb))
+                return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, size))
+            return super().__call__(s)
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        street = {3: "flop", 4: "turn", 5: "river"}.get(len(s.board), "flop")
+        r = self.rng.random()
+        def bet(frac):
+            return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(s.pot * frac)))
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            if street == "flop" and (strong or made and r < 0.6 or r < 0.25):
+                return bet(0.5)
+            if street == "turn" and (strong or r < 0.12):
+                return bet(0.5)
+            if street == "river" and strong:
+                return bet(0.9)
+            if street == "river" and r < self.river_bluff:
+                return bet(0.5)
+            return "check", 0
+        if strong and "raise" in valid and r < 0.1:
+            return bet(1.0)
+        if street == "flop":
+            ok = made or r < 0.25 + self.sticky
+        elif street == "turn":
+            ok = strong or made and r < 0.8 or r < 0.1 + self.sticky
+        else:
+            ok = strong or made and r < 0.3 + self.sticky
+        return ("call", 0) if ok and "call" in valid else ("fold", 0)
+
+
 def decider(name, seed):
     from bot.chipzen.adapter import Decider, v8_engine
     from bot.engine import Engine
@@ -615,6 +667,10 @@ def decider(name, seed):
         return AlizBot(seed)
     elif name == "alizT":                         # AlizBot that barrels the turn only 30% (honest-ish)
         return AlizBot(seed, barrel=0.30)
+    elif name == "bp":                            # Blueprint model (BlueprintBot)
+        return BlueprintBot(seed)
+    elif name == "bpL":                           # BlueprintBot that bluffs the river 25% and calls down stickier
+        return BlueprintBot(seed, river_bluff=0.25, sticky=0.15)
     elif name == "cute":                           # cutewalrus model (CuteBot)
         return CuteBot(seed)
     elif name == "cute2":                           # cutewalrus model (CuteBot2)
@@ -638,7 +694,7 @@ def decider(name, seed):
     return Decider(engine=e)
 
 
-F3_SEEDS = {"lilb": (13, 17), "jarvis": (14, 17), "jarvis2": (14, 17), "tide": (3, 12), "cute": (22, 32), "cute2": (22, 32), "auto": (3, 13), "auto2": (3, 13), "auto2L": (3, 13), "auto2W": (3, 13), "auto2T": (3, 13), "aliz": (12, 13), "alizT": (12, 13)}                       # folds to our 3-bets, 3-bets faced
+F3_SEEDS = {"lilb": (13, 17), "jarvis": (14, 17), "jarvis2": (14, 17), "tide": (3, 12), "cute": (22, 32), "cute2": (22, 32), "auto": (3, 13), "auto2": (3, 13), "auto2L": (3, 13), "auto2W": (3, 13), "auto2T": (3, 13), "aliz": (12, 13), "alizT": (12, 13), "bp": (9, 17), "bpL": (9, 17)}                       # folds to our 3-bets, 3-bets faced
 FOLD_SEEDS = {"lilb": (39, 60)}                    # folds to our postflop bets, times faced
 SIZE_SEEDS = {"teller": ((10, 10), (0, 10)), "teller_rev": ((0, 10), (10, 10))}   # (weak, n) small, big
 
