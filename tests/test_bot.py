@@ -361,3 +361,99 @@ def test_reraise_war_all_in_calls_use_raw_equity():
     assert not any("x0.55" in n for n in d.notes)
     four = [[Act("btn", "raise", 3), Act("bb", "raise", 9), Act("btn", "raise", 15)]]
     assert 0 < eng.decide("bb", "Ts9h", "", four, sample=False).probs.get("fold", 0) <= 1
+
+
+def test_risk_guard_is_opt_in_and_folds_one_pair_stack_offs():
+    """risk_guard (opt-in): off by default; with it on, a big turn call/raise with middle pair moves to a fold,
+    while two pair+, small commitments, flush draws and an over-bluff read keep the default."""
+    from bot.engine import risk_tier
+    eng = Engine(exact_required=False, seed=0, pot_odds=True)
+    assert (eng.risk_guard, eng.risk_lvl) == (0.0, 0)
+    pre = [Act("btn", "raise", 2.25), Act("bb", "call")]
+    hist = lambda bet: [pre, [Act("bb", "check"), Act("btn", "bet", 4.5), Act("bb", "call")],
+                        [Act("bb", "check"), Act("btn", "bet", bet)]]
+    turn = lambda hole, bet=40.0, board="Kh8d3c2s": eng.decide("bb", hole, board, hist(bet), sample=False)
+    base = {h: turn(h).probs for h in ("8s7c", "Kd8s", "Ts9s", "Th9h")}
+    small = turn("8s7c", 6.0).probs
+    draw = turn("Ts9s", board="Kh8s3s2d").probs
+    assert not any(n.startswith("risk_guard") for n in turn("8s7c").notes)
+    eng.risk_guard = 1.0
+    d = turn("8s7c")
+    assert risk_tier([__import__("eval7").Card(c) for c in ("8s", "7c")],
+                     [__import__("eval7").Card(c) for c in ("Kh", "8d", "3c", "2s")]) == 0
+    assert base["8s7c"].get("fold", 0) < 0.99                             # the default calls some
+    assert d.probs.get("fold", 0) > base["8s7c"].get("fold", 0)
+    assert any(n.startswith("risk_guard") for n in d.notes)
+    assert abs(d.probs.get("fold", 0) - 1) < 1e-6                        # guard 1.0: every big call/raise folds
+    assert turn("Kd8s").probs == base["Kd8s"]                             # two pair of our own: untouched
+    assert turn("8s7c", 6.0).probs == small                               # a small bet doesn't commit us
+    assert turn("Ts9s", board="Kh8s3s2d").probs == draw                    # flush draw: untouched
+    eng.risk_trust = 1.0                                                  # the read says they over-bluff: skip
+    assert turn("8s7c").probs == base["8s7c"]
+    eng.risk_trust, eng.risk_guard = 9.0, 0.5
+    half = turn("8s7c").probs
+    assert abs(sum(half.values()) - 1) < 1e-6 and half.get("fold", 0) >= base["8s7c"].get("fold", 0) - 1e-9
+
+
+def test_giveup_is_opt_in_and_bets_after_a_flop_bettor_checks():
+    """giveup (opt-in): off by default; on the river after the flop bettor checked the turn through, air and top pair
+    move checks to a bet while middle pair keeps its showdown check; on the turn, a pair bets when the flop bettor
+    checks to us; no flop bet by them leaves it alone."""
+    eng = Engine(exact_required=False, seed=0, pot_odds=True)
+    assert (eng.giveup_val, eng.giveup_bluff) == (0.0, 0.0)
+    pre = [Act("btn", "raise", 2.25), Act("bb", "call")]
+    fl = [Act("bb", "check"), Act("btn", "bet", 1.5), Act("bb", "call")]
+    river = lambda hole, flop=fl: eng.decide("bb", hole, "Kh8d3c2s5d", [pre, flop, [Act("bb", "check"),
+                                             Act("btn", "check")], []], sample=False)
+    turn = lambda hole: eng.decide("btn", hole, "Kh8d3c2s", [pre, [Act("bb", "bet", 1.5), Act("btn", "call")],
+                                   [Act("bb", "check")]], sample=False)
+    chk = lambda d: d.probs.get("check", 0.0)
+    b_air, b_mid, b_top, b_turn = river("Js9h"), river("8s7c"), river("KsQd"), turn("8s7c")
+    nofl = river("Js9h", [Act("bb", "check"), Act("btn", "check")])
+    assert not any(n.startswith("giveup") for d in (b_air, b_mid, b_top, b_turn) for n in d.notes)
+    eng.giveup_val = eng.giveup_bluff = 1.0
+    if chk(b_air) > 0:
+        assert chk(river("Js9h")) < 1e-9 and any(n.startswith("giveup") for n in river("Js9h").notes)
+    if chk(b_top) > 0:
+        assert chk(river("KsQd")) < 1e-9
+    assert river("8s7c").probs == b_mid.probs                             # middle pair: showdown value
+    if chk(b_turn) > 0:
+        assert chk(turn("8s7c")) < 1e-9
+    assert chk(b_air) > 0 or chk(b_turn) > 0                              # the test exercises at least one spot
+    assert river("Js9h", [Act("bb", "check"), Act("btn", "check")]).probs == nofl.probs   # no flop bet: untouched
+    eng.giveup_bluff = 0.5
+    half = river("Js9h").probs
+    assert abs(sum(half.values()) - 1) < 1e-6
+
+
+def test_bait_is_opt_in_and_flats_strong_hands():
+    """bait (opt-in): off by default; with bait_flat, strong hands facing a flop bet move raise mass to a call;
+    weak hands, the river and bait_lvl 0 with top pair keep the default."""
+    eng = Engine(exact_required=False, seed=0, pot_odds=True)
+    assert (eng.bait_on, eng.bait_flat, eng.bait_mode, eng.bait_lvl) == (0.0, 0.0, 0, 0)
+    pre = [Act("btn", "raise", 2.25), Act("bb", "call")]
+    flop = lambda board, hole: eng.decide("bb", hole, board, [pre, [Act("bb", "check"), Act("btn", "bet", 4.5)]],
+                                          sample=False)
+    raise_mass = lambda d: sum(v for k, v in d.probs.items() if k.startswith("raise"))
+    base_set = flop("Kh8d3c", "8s8c")
+    base_tp = flop("Kh8d3c", "KsQd")
+    base_air = flop("Kh8d3c", "6s5s")
+    assert not any(n.startswith("bait") for n in base_set.notes)
+    eng.bait_flat = 0.5
+    d = flop("Kh8d3c", "8s8c")
+    assert raise_mass(base_set) > 0.5
+    assert abs(raise_mass(d) - raise_mass(base_set) * 0.5) < 1e-6
+    assert d.probs.get("call", 0.0) > base_set.probs.get("call", 0.0)
+    assert any(n.startswith("bait: flat") for n in d.notes)
+    assert flop("Kh8d3c", "KsQd").probs == base_tp.probs              # lvl 0: top pair is not strong
+    assert flop("Kh8d3c", "6s5s").probs == base_air.probs             # air never baits
+    eng.bait_lvl = 1
+    d = flop("Kh8d3c", "KsQd")
+    assert 0 < raise_mass(d) < raise_mass(base_tp)
+    assert abs(sum(d.probs.values()) - 1) < 1e-6
+    river = [pre, [Act("bb", "check"), Act("btn", "check")], [Act("bb", "check"), Act("btn", "check")],
+             [Act("bb", "check"), Act("btn", "bet", 4.5)]]
+    eng.bait_flat, eng.bait_lvl = 0.0, 0
+    r0 = eng.decide("bb", "8s8c", "Kh8d3c2h5s", river, sample=False).probs
+    eng.bait_flat, eng.bait_lvl = 1.0, 1
+    assert eng.decide("bb", "8s8c", "Kh8d3c2h5s", river, sample=False).probs == r0   # the river keeps the default

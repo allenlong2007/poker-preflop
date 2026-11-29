@@ -287,6 +287,7 @@ class Engine:
         # equity vs their jam range: the top share given by opp_jams = (deep preflop jams, deep preflop actions).
         self.deep_jam = deep_jam
         self.opp_jams = (0, 0)
+        self.deepjam_floor = 0.0      # opt-in: treat their deep jam range as at least this top share (0 = off)
         self.deepjam_borrow_frac = DEEPJAM_BORROW_FRAC   # 0: only true all-ins (the f59703f behaviour)
         self.opp_3bet = (0, 0)
         # light_3bet (Chipzen, 2026-11-16): opp_f3 = (folds to our 3-bets, our 3-bets they faced), set by the adapter.
@@ -348,6 +349,30 @@ class Engine:
         # PASSIVE_MIN_N actions) bets late mostly for value and calls down: turn/river defend x passive_def, bluffs x passive_bluff.
         self.passive_on, self.passive_def, self.passive_bluff = 0.0, 0.6, 0.6
         self.short_call_margin = 0.0          # short-stack mode: call only with equity >= price + this (0 = as before)
+        # commit_guard (opt-in, 0 = off; Chipzen 2026-11-25, HUBot R4 vs typeshii): facing a postflop bet with group >=
+        # commit_bkt (9 = gutshot/backdoor or worse), a raise that would leave less than commit_guard x the pot behind
+        # (if called) is a bluff that commits us; it folds instead, so we never bluff-raise into a call-off spot.
+        self.commit_guard, self.commit_bkt = 0.0, 9
+        # bait (opt-in, 0 = off) vs bots that bet and raise almost everything: with a strong hand on the flop or turn,
+        # first to act move bait_on of the check/bet mass to the smallest bet (bait_mode 0) or of the bet mass to a
+        # check (bait_mode 1); facing a bet move bait_flat of the raise mass to a call. bait_lvl 1 also counts top
+        # pair / overpair as strong (else two pair+, see strong_class). The river and short stacks keep the default.
+        self.bait_on, self.bait_flat, self.bait_mode, self.bait_lvl = 0.0, 0.0, 0, 0
+        # open_jam_eq (opt-in, 0 = off): in the big blind vs an open, hands below this equity vs a random hand stop
+        # jamming (the jam share calls). Cuts the solved tree's 25-40bb jam bluffs vs bots that rarely fold to 3-bets.
+        self.open_jam_eq = 0.0
+        # risk_guard (opt-in, 0 = off; 2026-11-27, past losses stacking off with middle pair): postflop, deep enough to
+        # be out of short-stack mode, a bet, raise or call that would put our total in at risk_commit or more of the
+        # effective stack, with one pair or less (risk_lvl 0: middle pair or worse, plus high card; 1: also top pair
+        # with a kicker under ten and underpairs; 2: every one-pair hand), moves risk_guard of its mass down a step:
+        # a bet or raise to the check or call, a call to the fold. Flop and turn flush draws and open-ended straight
+        # draws are left alone. A read that this bot over-bluffs this street (defend scale >= risk_trust) skips it.
+        self.risk_guard, self.risk_commit, self.risk_lvl, self.risk_trust = 0.0, 0.4, 0, 9.0
+        # giveup (opt-in, 0 = off; 2026-11-28, Phineas-IV replays): the opponent bet the flop alone, we called, and it
+        # then checked the turn (its showdowns there were ~48% air, ~30% weak pair) or the turn checked through (it
+        # folded 65% to river bets). giveup_val moves that share of our checks with a pair or better to a ~60% pot bet
+        # on the turn; giveup_bluff moves that share of our river checks (air, or top pair+) to a ~70% pot bet.
+        self.giveup_val, self.giveup_bluff = 0.0, 0.0
         self._depth_pots, self._solver_opts = {}, {}
         self.policy_overrides = {pot: Path(path) for pot, path in (policy_overrides or {}).items()}
         self._solver_flags = set()
@@ -429,6 +454,8 @@ class Engine:
             d.diagnostics.setdefault("base", {"source": d.source, "node": d.node, "probs": dict(d.probs)})
             d = self._apply(d, "monster", self._monster, hero, hole, board[:2 + st.street], st)
             d = self._apply(d, "trap", self._trap, hero, hole, board[:2 + st.street], st)
+            if getattr(self, "bait_on", 0) > 0 or getattr(self, "bait_flat", 0) > 0:
+                d = self._apply(d, "bait", self._bait, hero, hole, board[:2 + st.street], st)
             if self.river_jam:
                 d = self._apply(d, "river_jam", self._river_jam, hero, hole, board[:2 + st.street], st)
             size_on = False
@@ -456,6 +483,10 @@ class Engine:
                     _trace(d.diagnostics, "pot_odds", before, d.probs)
             if self.river_air:
                 d = self._apply(d, "river_air", self._river_air, hero, hole, board[:2 + st.street], st)
+            if (getattr(self, "giveup_val", 0) > 0 or getattr(self, "giveup_bluff", 0) > 0) and not self._short(st, hero):
+                d = self._apply(d, "giveup", self._giveup, hero, hole, board[:2 + st.street], st)
+            if getattr(self, "risk_guard", 0) > 0 and not self._short(st, hero):
+                d = self._apply(d, "risk_guard", self._risk_guard, hero, hole, board[:2 + st.street], st)
         d.diagnostics.update({
             "exact": exact,
             "context": {"hero_position": hero, "hero_hole": "".join(map(card_str, hole)),
@@ -636,6 +667,12 @@ class Engine:
         jw = getattr(self, "jam_vs_open", 0) if base == "bb_vs_raise" else (getattr(self, "jam_limp", 0)
               or getattr(self, "jam_wide", 0)) if base == "bb_vs_limp" else getattr(self, "jam_wide", 0) \
             if base == "btn_root" else 0
+        if getattr(self, "open_jam_eq", 0) > 0 and base == "bb_vs_raise" and probs.get("all-in", 0) > 0 \
+                and "call" in probs and _equity_vs_random().get(hand_class(hole), 1.0) < self.open_jam_eq:
+            before = dict(probs)
+            probs["call"] = probs.get("call", 0) + probs.pop("all-in")
+            probs["all-in"] = 0.0
+            _trace(diagnostics, "open_jam_cut", before, probs)
         if jw > 0 and "all-in" in opts and _equity_vs_random().get(hand_class(hole), 0) >= jw:
             before = dict(probs)
             probs = {a: (1.0 if a == "all-in" else 0.0) for a in probs}
@@ -854,6 +891,13 @@ class Engine:
         probs = self._exploit(probs, kind, bkt, notes, aggressive[0].to / P if aggressive else 0, st.street)
         for lab in [l for l in probs if l not in opts and l.startswith(("bet ", "lead "))]:   # minmax off-menu sizes
             opts[lab] = ("bet", bet_to(float(lab.split()[1])))
+        if getattr(self, "commit_guard", 0) > 0 and kind in ("bb_vs_bet", "btn_vs_lead") and bkt >= self.commit_bkt:
+            for lab in [l for l in probs if l.startswith("raise") and probs[l] > 0 and l in opts]:
+                add_h, add_o = opts[lab][1] - st.inp[hero], opts[lab][1] - st.inp[other]
+                left_after = min(hero_left - add_h, st.left(other) - add_o)
+                if left_after < self.commit_guard * (st.pot() + add_h + add_o):
+                    probs["fold"] = probs.get("fold", 0) + probs.pop(lab)
+                    notes.append(f"commit_guard: {lab} would leave {max(0.0, left_after):.1f}bb behind -> fold")
         # Can't raise an all-in player; a raise that needs the whole stack is an all-in.
         if opp_all_in or hero_left <= b_facing + EPS:
             for lab in [l for l in probs if l.startswith("raise")]:
@@ -903,6 +947,48 @@ class Engine:
                 target = max(bets, key=lambda k: self._options[k][1])
         d.probs = {target: 1.0}
         d.notes.append(f"the nuts: {target} (never just call or check)")
+        return d
+
+    def _bait(self, d, hero, hole, board, st):
+        """Opt-in bait (see __init__): let a hyper-aggressive opponent put the money in against a strong hand."""
+        if st.street == 3 or self._short(st, hero):
+            return d
+        h, b = list(hole), list(board)
+        if strong_class(h, b) is None and not (self.bait_lvl >= 1 and not weak_showdown(h, b)):
+            return d
+        opts, p = self._options, dict(d.probs)
+        if st.facing(hero) > EPS:
+            raises = [k for k in p if k.startswith("raise") and p[k] > 0]
+            if not raises or self.bait_flat <= 0 or not ("call" in opts or "call" in p):
+                return d
+            moved = sum(p[k] for k in raises) * self.bait_flat
+            for k in raises:
+                p[k] *= 1 - self.bait_flat
+            p["call"] = p.get("call", 0.0) + moved
+            note = f"bait: flat {moved:.0%} of the raises"
+        else:
+            bets = [k for k in opts if opts[k][0] in ("bet", "raise")]
+            if not bets or self.bait_on <= 0:
+                return d
+            if self.bait_mode >= 1:
+                if "check" not in opts and "check" not in p:
+                    return d
+                moved = sum(p.get(k, 0.0) for k in bets) * self.bait_on
+                for k in bets:
+                    if k in p:
+                        p[k] *= 1 - self.bait_on
+                p["check"] = p.get("check", 0.0) + moved
+                note = f"bait: check {moved:.0%}"
+            else:
+                small = min(bets, key=lambda k: opts[k][1])
+                src = [k for k in p if k != small and (k == "check" or k in bets)]
+                moved = sum(p[k] for k in src) * self.bait_on
+                for k in src:
+                    p[k] *= 1 - self.bait_on
+                p[small] = p.get(small, 0.0) + moved
+                note = f"bait: {small} +{moved:.0%}"
+        d.probs = _normalise(p)
+        d.notes.append(note)
         return d
 
     def _river_jam(self, d, hero, hole, board, st):
@@ -1078,6 +1164,7 @@ class Engine:
         base = DEEPJAM_PRIOR / DEEPJAM_RANGE_SCALE          # the prior jam rate per deep action
         share = float(min(1.0, max(DEEPJAM_PRIOR, (k + base * DEEPJAM_WEIGHT) / (n + DEEPJAM_WEIGHT)
                                    * DEEPJAM_RANGE_SCALE)))
+        share = max(share, min(1.0, getattr(self, "deepjam_floor", 0.0)))
         add = b + max(0.0, min(st.left(hero) - b, st.left(opp)))  # our chips in if it all goes in
         opp_add = min(st.left(opp), max(0.0, st.left(hero) - b))
         eq, need = _equity_vs_top(hole, share), add / (st.pot() + add + opp_add)
@@ -1216,6 +1303,84 @@ class Engine:
         call = d.probs.pop("call")
         d.probs["fold"] = d.probs.get("fold", 0.0) + call
         d.notes.append(f"river air: high card {'raised' if raised else 'vs bet'}, call {call:.0%} -> fold")
+        return d
+
+    def _giveup(self, d, hero, hole, board, st):
+        """Opt-in (see __init__): bet when the flop bettor gives up on the turn or checks the turn through."""
+        if st.street < 2 or st.facing(hero) > EPS or not d.probs.get("check"):
+            return d
+        other = "bb" if hero == "btn" else "btn"
+        fl = st.history[1]
+        agg = [a for a in fl if a.kind in ("bet", "raise")]
+        if len(agg) != 1 or agg[0].player != other or not any(a.player == hero and a.kind == "call" for a in fl):
+            return d
+        cur = st.history[st.street]
+        if st.street == 2:
+            share = self.giveup_val
+            if not (cur and cur[-1].player == other and cur[-1].kind == "check"):
+                return d
+            h, b = list(hole), list(board)
+            if not (eval7.evaluate(h + b) >> 24 > eval7.evaluate(b) >> 24):
+                return d
+            frac = 0.6
+        else:
+            share = self.giveup_bluff
+            tu = st.history[2]
+            if not tu or any(a.kind != "check" for a in tu) or any(a.player == other and a.kind != "check" for a in cur):
+                return d
+            h, b = list(hole), list(board)
+            made = eval7.evaluate(h + b) >> 24 > eval7.evaluate(b) >> 24
+            tier = risk_tier(h, b)
+            if made and tier is not None and tier < 1:
+                return d                                       # middle / bottom pair: keep the showdown value
+            frac = 0.7
+        if share <= 0:
+            return d
+        opts, P = self._options, st.pot()
+        bets = [k for k, v in opts.items() if v[0] == "bet" and v[1] > st.inp[hero] + EPS]
+        if not bets:
+            return d
+        k = min(bets, key=lambda k: abs((opts[k][1] - st.inp[hero]) / max(P, EPS) - frac))
+        m = d.probs["check"] * share
+        p = dict(d.probs)
+        p["check"] -= m
+        p[k] = p.get(k, 0.0) + m
+        d.probs = _normalise(p)
+        d.notes.append(f"giveup ({'turn' if st.street == 2 else 'river'}): {m:.0%} check -> {k}")
+        return d
+
+    def _risk_guard(self, d, hero, hole, board, st):
+        """Opt-in (see __init__): don't stack off with one pair or less unless the read says they over-bluff."""
+        h, b = list(hole), list(board)
+        tier = risk_tier(h, b)
+        if tier is None or tier > self.risk_lvl or self._defend(st.street) >= self.risk_trust:
+            return d
+        if st.street < 3 and _big_draw(h, b):
+            return d
+        opts, p = self._options, dict(d.probs)
+        put = st.stack - st.left(hero) - st.inp[hero]            # chips in before this street
+        line = self.risk_commit * st.stack
+        heavy = lambda k: k in opts and opts[k][0] in ("bet", "raise", "call") and put + opts[k][1] >= line - EPS
+        facing = st.facing(hero) > EPS
+        down = "call" if facing else "check"
+        moved_up = 0.0
+        for k in [k for k in p if k != "call" and heavy(k) and p[k] > 0]:
+            m = p[k] * self.risk_guard
+            p[k] -= m
+            moved_up += m
+            p[down] = p.get(down, 0.0) + m
+        if down not in opts:
+            opts[down] = ("call", min(st.inp["bb" if hero == "btn" else "btn"], st.inp[hero] + st.left(hero))) \
+                if facing else ("check", 0)
+        moved_call = 0.0
+        if facing and heavy("call") and "fold" in opts and p.get("call", 0) > 0:
+            moved_call = p["call"] * self.risk_guard
+            p["call"] -= moved_call
+            p["fold"] = p.get("fold", 0.0) + moved_call
+        if moved_up + moved_call <= 1e-6:
+            return d
+        d.probs = _normalise(p)
+        d.notes.append(f"risk_guard (tier {tier}): {moved_up:.0%} bet/raise -> {down}, {moved_call:.0%} call -> fold")
         return d
 
     def _small_raise(self, d, hero, hole, st):
@@ -1785,6 +1950,50 @@ def strong_class(hole, board):
     if t == 3:
         return "set" if hole[0].rank == hole[1].rank else "trips"
     return {4: "straight", 5: "flush"}.get(t, "full house+")
+
+
+def risk_tier(hole, board):
+    """risk_guard tier: 0 middle pair or worse (and high card), 1 top pair with a kicker under ten or a pocket pair
+    between the top two board cards, 2 top pair ten+ kicker or an overpair; None for two pair of our own or better."""
+    t, bt = eval7.evaluate(hole + board) >> 24, eval7.evaluate(board) >> 24
+    if t <= bt:
+        return 0
+    if t >= 3:
+        return None
+    ranks = sorted({c.rank for c in board}, reverse=True)
+    hr = [c.rank for c in hole]
+    if t == 2 and bt == 0:
+        if hr[0] != hr[1] and all(r in ranks for r in hr):
+            return None                                       # two pair with both hole cards
+    if hr[0] == hr[1]:
+        if hr[0] > ranks[0]:
+            return 2
+        return 1 if len(ranks) > 1 and hr[0] > ranks[1] else 0
+    paired = [r for r in hr if r in ranks]
+    if not paired:
+        return 0
+    p = max(paired)
+    if p == ranks[0]:
+        kick = [r for r in hr if r != p]
+        return 2 if not kick or kick[0] >= 8 else 1          # rank 8 = ten
+    return 0
+
+
+def _big_draw(hole, board):
+    """A flush draw or an open-ended straight draw using a hole card (flop and turn)."""
+    if len(board) >= 5:
+        return False
+    cards = hole + board
+    for suit in range(4):
+        if sum(c.suit == suit for c in cards) == 4 and any(c.suit == suit for c in hole):
+            return True
+    have = {c.rank + 1 for c in cards} | ({0} if any(c.rank == 12 for c in cards) else set())
+    mine = {c.rank + 1 for c in hole} | ({0} if any(c.rank == 12 for c in hole) else set())
+    for lo in range(1, 10):                                   # ranks lo..lo+3, open at lo-1 and lo+4
+        win = set(range(lo, lo + 4))
+        if win <= have and win & mine and lo + 4 <= 13:
+            return True
+    return False
 
 
 def weak_showdown(hole, board):

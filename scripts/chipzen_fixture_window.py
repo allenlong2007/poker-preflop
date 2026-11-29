@@ -6,7 +6,9 @@ Every minute: read the public fixtures list. If none of them include our bot yet
 runner alone. Once they are published, the runner should be up from LEAD before each unfinished fixture until TAIL
 after it (or while a match is still writing hands), and down otherwise. Logs to output/chipzen/window.log.
 """
+import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -42,9 +44,12 @@ def runner_pids(bot):
     return [int(p) for p in out.split()]
 
 
-def start(bot):
+def start(bot, output=None, profile="v8"):
+    options = ["--profile", profile]
+    if output is not None:
+        options.extend(["--out", str(output)])
     with RUNLOG.open("a") as f:
-        subprocess.Popen(["caffeinate", "-is", PY, "scripts/chipzen_remote.py", bot], cwd=ROOT, stdout=f, stderr=f,
+        subprocess.Popen(["caffeinate", "-is", PY, "scripts/chipzen_remote.py", bot, *options], cwd=ROOT, stdout=f, stderr=f,
                          stdin=subprocess.DEVNULL, start_new_session=True)
     log("runner START")
 
@@ -56,7 +61,7 @@ def stop(bot):
     log("runner STOP")
 
 
-def main(comp, bot):
+def main(comp, bot, output=None, profile="v8"):
     log(f"manager up: competition {comp}, lead {LEAD}, tail {TAIL}")
     published, last_want = False, None
     while True:
@@ -81,7 +86,7 @@ def main(comp, bot):
         active = HANDS.exists() and time.time() - HANDS.stat().st_mtime < ACTIVE_S
         up = bool(runner_pids(bot))
         if (want or active) and not up:
-            start(bot)
+            start(bot, output, profile)
         elif not want and not active and up:
             stop(bot)
         if want != last_want:
@@ -91,4 +96,17 @@ def main(comp, bot):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], sys.argv[2])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("competition_id")
+    parser.add_argument("bot_id")
+    parser.add_argument("--out", type=Path, default=ROOT / "output/chipzen")
+    parser.add_argument("--profile", choices=("v8", "uhbot_v1"), default="v8")
+    args = parser.parse_args()
+    output = args.out if args.out.is_absolute() else ROOT / args.out
+    if args.profile == "uhbot_v1" and output.resolve() == (ROOT / "output/chipzen").resolve():
+        parser.error("Bot2 requires a separate --out directory")
+    os.umask(0o077)
+    output.mkdir(parents=True, exist_ok=True)
+    output.chmod(0o700)
+    LOG, RUNLOG, HANDS = (output / name for name in ("window.log", "runner.log", "hands.jsonl"))
+    main(args.competition_id, args.bot_id, output, args.profile)

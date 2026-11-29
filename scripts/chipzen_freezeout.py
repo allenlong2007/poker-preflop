@@ -196,6 +196,57 @@ class JarvisBot:
         return call if k == "top" or k == "pair" and r < 0.2 else fold
 
 
+class JarvisBot3(JarvisBot):
+    """Jarvis recalibrated from the full public archive (2026-11-23, 1564 HU hands): folds ~75% to 3-bets (not 82%),
+    BB folds ~66% vs a 3bb open deep / ~70% at 15-35bb, 3-bets ~12% deep; below 15bb jams ~70% of limps. Postflop
+    by faced size: flop folds 50% small / 58% medium / 76%+ pot+, turn sticky (~29%), river folds 10% to small bets
+    but 76% to 40-80% pot. River raises are value. f3: share of its opens that continue vs a 3-bet (sticky: 0.35)."""
+
+    def __init__(self, seed, cont3=0.25):
+        super().__init__(seed)
+        self.cont3 = cont3
+
+    def _act(self, s):
+        from bot.chipzen.adapter import big_blind
+        hole = "".join(map(str, s.hole_cards))
+        p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+        bb = big_blind(s.action_history, 100)
+        eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+        valid, r = s.valid_actions, self.rng.random()
+        allin_vs = s.opponent_stacks[0] == 0
+        to = lambda x: ("raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x))))
+        fold = ("check", 0) if "check" in valid else ("fold", 0)
+        call = ("call", 0) if "call" in valid else ("check", 0)
+        if s.phase != "preflop" or allin_vs or s.to_call == bb // 2:
+            pass
+        elif s.to_call == 0:                                          # BB vs a limp
+            if eff < 15:
+                return ("raise", s.max_raise) if p <= 0.70 and "raise" in valid else ("check", 0)
+            return to(3.5 * bb) if p <= 0.29 and "raise" in valid else ("check", 0)
+        elif s.to_call <= 4 * bb:                                     # BB vs an open
+            if p <= (0.12 if eff >= 35 else 0.08) and "raise" in valid:
+                return to(3 * (s.to_call + bb))
+            return call if p <= (0.345 if eff >= 35 else 0.30) else fold
+        else:                                                         # vs a 3-bet or bigger: continue top cont3 of opens
+            top = self.cont3 * (0.80 if eff >= 35 else 0.64)
+            if p <= 0.03 and "raise" in valid:
+                return ("raise", s.max_raise)
+            return call if p <= top else fold
+        if s.phase == "preflop":
+            return super()._act(s)
+        k = self._kind(hole, s.board)
+        street = len(s.board) - 2
+        if s.to_call and not allin_vs and k != "str":
+            frac = s.to_call / max(1, s.pot - s.to_call)
+            if street == 1 and frac > 0.8:                            # pot-size flop bets: folds ~76%+
+                return call if k == "top" or k == "draw" and r < 0.4 else fold
+            if street == 3:
+                if frac < 0.4:                                        # small river bets: calls ~90%
+                    return call if k in ("top", "pair") or r < 0.6 else fold
+                return call if k == "top" and r < 0.75 or k == "pair" and r < 0.1 else fold
+        return super()._act(s)
+
+
 class TideBot(JarvisBot):
     """tidewater_rnr as scouted 2026-11-19 (576 hands): SB raises 64% (2-3x) / limps 30% / folds 6%; BB defends 81%
     vs opens (3-bets 18% to ~3x), raises 37% of limps; vs our 3-bet folds only 25% (4-bets 17%). Postflop: as the
@@ -648,10 +699,858 @@ class EvmBot(Rule):
         return ("call", 0) if ok and "call" in valid else ("fold", 0)
 
 
+class TuringBot(Rule):
+    """Turing model from 347 HU hands vs house bots (2026-11-23): button limps ~51%, opens 2.5bb ~42%, folds ~7%,
+    folds ~54% of its limps to a raise; big blind folds ~45% vs an open, 3-bets ~15%, raises ~21% over a limp.
+    Postflop it bets ~40% when checked to with plenty of air (shown flop bets 9/16 air), uses 1/3-2/3 pot and some
+    polarized river overbets (1.25 pot), and folds ~56% to bets (flop 57%, turn 40%, river 70%), rarely raising."""
+
+    def __init__(self, seed, air=0.30, fold_flop=0.57, jam=0.045):
+        super().__init__(shove=0.45, call=0.40, open_=0.93, deep_bb=12, seed=seed, x3=3.0)
+        self.air, self.fold_flop, self.jam, self.limped = air, fold_flop, jam, None
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid = s.valid_actions
+        r = self.rng.random()
+        def to(x):
+            return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            if eff <= self.deep or not s.opponent_stacks[0] or s.to_call > 4 * bb:
+                if s.to_call > 4 * bb and s.opponent_stacks[0] and s.to_call < 0.4 * (s.to_call + sum(s.opponent_stacks)):
+                    if p <= 0.04 and "raise" in valid:        # facing our 3-bet: jams the top, folds ~half the rest
+                        return "raise", s.max_raise
+                    return ("call", 0) if p <= 0.20 and "call" in valid else ("fold", 0)
+                return super().__call__(s)
+            if s.to_call == bb // 2 and eff > 25 and r < self.jam and p <= 0.80 and "raise" in valid:
+                return "raise", s.max_raise                  # deep open-jam with a wide, weak range (QTo, 44, A4o seen)
+            if bb // 2 < s.to_call <= 4 * bb and eff > 25 and r < self.jam * 0.7 and p <= 0.50 and "raise" in valid:
+                return "raise", s.max_raise                  # jam over an open
+            if s.to_call == bb // 2:                         # button, first in
+                if p > 0.93:
+                    return ("fold", 0)
+                if "raise" in valid and (p <= 0.30 or r < 0.15):
+                    return to(2.5 * bb)
+                self.limped = s.hand_number
+                return ("call", 0)
+            if s.to_call and self.limped == s.hand_number:   # limped, now raised: folds ~54%, re-raises rarely
+                if p <= 0.05 and "raise" in valid:
+                    return to(3 * (s.to_call + bb))
+                return ("call", 0) if p <= 0.62 and "call" in valid else ("fold", 0)
+            if not s.to_call:                                # big blind over a limp: raises ~21%
+                return to(3.5 * bb) if p <= 0.21 and "raise" in valid else ("check", 0)
+            if p <= 0.15 and "raise" in valid:               # big blind vs an open: 3-bets ~15%, folds ~45%
+                return to(self.x3 * (s.to_call + bb))
+            return ("call", 0) if p <= 0.55 and "call" in valid else ("fold", 0)
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        street = {3: "flop", 4: "turn", 5: "river"}.get(len(s.board), "flop")
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            if strong and r < 0.7 or made and r < 0.35 or r < self.air:
+                if street == "river" and (strong or not made) and self.rng.random() < 0.4:
+                    return to(1.25 * s.pot)                  # polarized overbet
+                return to((0.33 if self.rng.random() < 0.4 else 0.6) * s.pot)
+            return "check", 0
+        if strong and "raise" in valid and r < 0.06:
+            return to(s.to_call + s.pot)
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        if street == "flop" and frac > 0.8:                  # pot-size flop bets: folds ~71% (vs ~43% to <= 2/3 pot)
+            ok = made and r < 0.55 or r < 0.08
+        elif street == "flop":
+            ok = made or r < 0.75 - self.fold_flop          # floats some draws/air
+        elif street == "turn":
+            ok = made or r < 0.15
+        else:
+            ok = strong or made and r < 0.25
+        return ("call", 0) if ok and "call" in valid else ("fold", 0)
+
+
+class AlexBot(Rule):
+    """ALEXANDRA model from 1481 HU hands (2026-11-23): deep button opens 2.5bb ~80%, limps ~9%, folds ~9%; short
+    (<25bb) folds ~54%, limps some premiums; folds ~84% to a 3-bet; big blind folds ~44% vs an open, calls ~47%,
+    3-bets to 9bb ~6%, raises 4bb over a limp ~20%; short, folds ~87% to big raises/jams. Postflop it bets first or
+    when checked to ~50% (mostly half pot, value-heavy), rarely raises, and folds by size: small bets 14/24/34%
+    (flop/turn/river), half pot+ 50/71/68%, pot most of the time. sticky: the adapting version (size-blind, 3-bet
+    folds ~65%)."""
+
+    def __init__(self, seed, sticky=False, short_fold=False, big_flop=False):
+        super().__init__(shove=0.35, call=0.12, open_=0.90, deep_bb=25, seed=seed, x3=3.6)
+        self.sticky, self.limped, self.short_fold, self.big_flop = sticky, None, short_fold, big_flop
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid = s.valid_actions
+        r = self.rng.random()
+        def to(x):
+            return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            allin_vs = s.opponent_stacks[0] == 0
+            if allin_vs or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return ("call", 0) if p <= (0.12 if eff <= 25 else 0.10) and "call" in valid else ("fold", 0)
+            if s.to_call > 4 * bb:                           # facing our 3-bet (or a big raise short)
+                if eff <= 25:
+                    return ("call", 0) if p <= 0.12 and "call" in valid else ("fold", 0)
+                if p <= 0.015 and "raise" in valid:
+                    return "raise", s.max_raise
+                cont = 0.30 if self.sticky else 0.13
+                return ("call", 0) if p <= cont and "call" in valid else ("fold", 0)
+            if s.to_call == bb // 2:                         # button, first in
+                if self.short_fold and eff <= 15:            # S16 R1 vs Turing: <=15bb folds 20/25, limps 4, raises 1
+                    if p <= 0.04 and "raise" in valid:
+                        return to(2 * bb)
+                    if p <= 0.20:
+                        self.limped = s.hand_number
+                        return ("call", 0)
+                    return ("fold", 0)
+                if eff <= 25:
+                    if p <= 0.08 and r < 0.25 or 0.35 < p <= 0.44:
+                        self.limped = s.hand_number
+                        return ("call", 0)
+                    return to(2.5 * bb) if p <= 0.35 and "raise" in valid else ("fold", 0)
+                if p > 0.90:
+                    return ("fold", 0)
+                if p > 0.80 or r < 0.03:
+                    self.limped = s.hand_number
+                    return ("call", 0)
+                return to(2.5 * bb) if "raise" in valid else ("call", 0)
+            if s.to_call and self.limped == s.hand_number:   # limped, now raised
+                return ("call", 0) if p <= 0.35 and "call" in valid else ("fold", 0)
+            if not s.to_call:                                # big blind over a limp: raises 4bb ~20%
+                return to(4 * bb) if p <= 0.20 and "raise" in valid else ("check", 0)
+            if p <= 0.06 and "raise" in valid:               # big blind vs an open: 3-bets ~6% to 9bb
+                return to(self.x3 * (s.to_call + bb))
+            return ("call", 0) if p <= 0.53 and "call" in valid else ("fold", 0)
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        street = {3: "flop", 4: "turn", 5: "river"}.get(len(s.board), "flop")
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            if strong and r < 0.85 or made and r < 0.55 or r < 0.12:
+                big = 0.45 if self.big_flop and street == "flop" else 0.2   # R2 vs stebin: half its flop bets ~pot
+                return to((1.0 if self.rng.random() < big else 0.55) * s.pot)
+            return "check", 0
+        if strong and "raise" in valid and r < 0.05:
+            return to(s.to_call + s.pot)
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        i = {"flop": 0, "turn": 1, "river": 2}[street]
+        if frac < 0.4 or self.sticky and frac < 0.8:
+            ok = made and (i < 2 or r < 0.9) or r < (0.75, 0.45, 0.10)[i]
+        elif frac < 0.8:
+            ok = strong or made and r < (0.6, 0.3, 0.2)[i] or r < (0.1, 0.03, 0.02)[i]
+        else:
+            ok = strong and r < 0.9 or self.sticky and made and r < 0.3
+        return ("call", 0) if ok and "call" in valid else ("fold", 0)
+
+
+class TypeBot(Rule):
+    """typeshii model from 114 public HU hands (3 practice + S16 R1, 2026-11-24): button limps ~58%, opens 2.5bb ~32%,
+    folds ~10% (<=15bb: jams or folds); big blind vs an open calls ~37%, folds ~32%, 3-bets to 9bb ~26% (mid stacks call
+    ~71%); raises 3.5bb over a limp ~50% deep; calls 3-bets (3/3). Postflop it never raised in 114 hands, bets first or when
+    checked to a lot (flop 73%, turn 55%, river 53%, sizes 1/3 to pot), folds about half to 2/3-pot flop bets, 2/3 to pot,
+    all 7 overbets it faced (flop/river), but called all 3 small turn bets. sticky: the adapting version (calls more)."""
+
+    def __init__(self, seed, sticky=False, recent=False, raises=False):
+        super().__init__(shove=0.40, call=0.15, open_=0.90, deep_bb=15, seed=seed, x3=3.6)
+        self.sticky, self.limped, self.recent = sticky, None, recent   # recent: + S16 R2 vs UHbot (74 hands)
+        self.raises = raises                         # S16 R3 vs Turing: jammed the turn over a bet with TT on A-A-4-7
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid = s.valid_actions
+        r = self.rng.random()
+        def to(x):
+            return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))
+        def call_or_fold(ok):
+            return ("call", 0) if ok and "call" in valid else ("fold", 0)
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            allin_vs = s.opponent_stacks[0] == 0
+            if allin_vs or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return call_or_fold(p <= (0.22 if self.sticky else 0.15))
+            if s.to_call == bb // 2:                         # button, first in
+                if eff <= 15:
+                    jam = 0.80 if self.recent and eff <= 12 else 0.40   # R2: jammed 4/4 at <=11bb (incl 52o)
+                    return ("raise", s.max_raise) if p <= jam and "raise" in valid else ("fold", 0)
+                if p > 0.90:
+                    return ("fold", 0)
+                if r < (0.7 if p <= 0.20 else 0.25) and "raise" in valid:
+                    return to(2.5 * bb)
+                self.limped = s.hand_number
+                return ("call", 0)
+            if s.to_call > 4 * bb and not (self.recent and self.limped == s.hand_number):   # our 3-bet or a big raise
+                jam, cont = (0.15, 0.40) if self.recent else (0.03, 0.60)  # R2: 3-bets jam 2, fold 2 (archive: call 3)
+                if p <= jam and "raise" in valid:
+                    return "raise", s.max_raise
+                return call_or_fold(p <= cont)
+            if s.to_call and self.limped == s.hand_number:   # limped, now raised (R2: call 6, fold 3, jam 1)
+                if p <= (0.08 if self.recent else 0.03) and "raise" in valid:
+                    return "raise", s.max_raise
+                return call_or_fold(p <= (0.45 if self.recent else 0.50))
+            if not s.to_call:                                # big blind over a limp
+                if eff > 40:
+                    return to(3.5 * bb) if p <= 0.50 and "raise" in valid else ("check", 0)
+                if p <= 0.14 and "raise" in valid:
+                    return "raise", s.max_raise
+                return to(3.5 * bb) if p <= 0.28 and "raise" in valid else ("check", 0)
+            if eff > 40:                                     # big blind vs an open (R2: folds 59%, 3-bets 12%)
+                c = 0.55 if self.recent else 0.68
+                if p <= (0.04 if self.recent else 0.05) and "raise" in valid:
+                    return "raise", s.max_raise
+                if (p <= (0.14 if self.recent else 0.18) or c - 0.06 < p <= c) and "raise" in valid:
+                    return to(9 * bb)
+                return call_or_fold(p <= c)
+            return call_or_fold(p <= (0.60 if self.recent else 0.71))
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        i = {3: 0, 4: 1, 5: 2}.get(len(s.board), 0)
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            if strong and r < (1.0, 0.95, 0.95)[i] or made and r < (0.85, 0.6, 0.5)[i] or r < (0.6, 0.35, 0.3)[i]:
+                q = self.rng.random()
+                return to((1.0 if q < 0.42 else 0.66 if q < 0.75 else 0.33) * s.pot)
+            return "check", 0
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        st = self.sticky
+        if self.raises and strong and i >= 1 and frac <= 1.1 and "raise" in valid and self.rng.random() < 0.35:
+            return "raise", s.max_raise
+        if frac < 0.45 and self.recent:                  # R2: folded all 4 small flop/turn bets vs UHbot
+            ok = made and r < ((0.8, 0.7, 0.6) if not st else (0.95, 0.85, 0.75))[i] or r < ((0.25, 0.25, 0.1) if not st else (0.4, 0.4, 0.2))[i]
+        elif frac < 0.45:
+            ok = made and (i < 2 or r < 0.8) or r < ((0.5, 0.6, 0.2) if not st else (0.6, 0.7, 0.35))[i]
+        elif frac < 0.75:
+            mk = ((0.6, 0.45, 0.3) if not st else (0.8, 0.65, 0.5)) if self.recent else ((0.7, 0.5, 0.3) if not st else (0.9, 0.7, 0.5))
+            ok = strong or made and r < mk[i] or r < ((0.15, 0.05, 0.0) if self.recent else (0.2, 0.1, 0.0))[i]
+        elif frac <= 1.1:
+            ok = strong and r < (1.0, 1.0, 0.9)[i] or made and r < ((0.4, 0.4, 0.0) if not st else (0.6, 0.6, 0.3))[i]
+        else:
+            ok = strong and r < (0.8, 0.9, 0.7)[i] or made and r < ((0.0, 0.3, 0.0) if not st else (0.3, 0.5, 0.2))[i]
+        return call_or_fold(ok)
+
+
+class ShadowBot(Rule):
+    """Shadow model from 799 public HU hands (22 challenges since 2026-11-14, incl. S16 R1-R4). Button opens 2.5-2.7bb
+    ~70% deep / ~55% mid and folds the rest (limps ~20% mid/short); big blind raises every limp (4bb deep), vs an open
+    folds ~55%, calls ~28%, 3-bets ~17% deep; folds ~57% to 3-bets. Postflop it bets first or when checked to most of the
+    time (flop 77%, turn 75%, river 88%), ~70% of flop bets are overbets (>110% pot), and it raises ~75% of small bets it
+    faces. Its big bets and jams are bluff-heavy at showdown (about 1/3 air or board pair only).
+    honest: the version that bluffs about half as much (the risk case for calling down)."""
+
+    def __init__(self, seed, honest=False, jamcall=False, rejam=False, rtight=False, mini=False):
+        super().__init__(shove=0.40, call=0.20, open_=0.70, deep_bb=12, seed=seed)
+        self.honest, self.limped, self.opened = honest, None, None
+        self.jamcall = jamcall                       # + S16 R5: calls postflop all-ins 6/9, 5 of 6 shown were air
+        self.rejam, self.bet_at = rejam, None        # + S16 R6: re-raises over OUR raise of its bet were value (3 of 4)
+        self.mini = mini                             # S16 R7 era: opens 2bb and folds ~30% of buttons
+        self.rtight = rtight                         # river big bets at showdown were 85% pair+ (archive): few river bluffs
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid, r = s.valid_actions, self.rng.random()
+        bl = 0.5 if self.honest else 1.0
+        def to(x):
+            return ("raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))) if "raise" in valid \
+                else ("call", 0) if "call" in valid else ("check", 0)
+        def cf(ok):
+            return ("call", 0) if ok and "call" in valid else ("check", 0) if "check" in valid else ("fold", 0)
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            if s.opponent_stacks[0] == 0 or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return cf(p <= 0.22)
+            if s.to_call == bb // 2:                          # button, first in
+                if eff <= 12:
+                    return ("raise", s.max_raise) if p <= 0.40 and "raise" in valid else cf(p <= 0.60)
+                if p <= (0.70 if eff > 40 else 0.55):
+                    self.opened = s.hand_number
+                    return to((2.0 if self.mini else 2.5 if eff > 40 else 2.7) * bb)
+                if eff <= 40 and p <= 0.75:
+                    self.limped = s.hand_number
+                    return ("call", 0)
+                return ("fold", 0)
+            if not s.to_call:                                 # big blind over a limp: raises (almost) always
+                return to(4 * bb) if eff > 40 or r < 0.8 else ("check", 0)
+            if self.opened == s.hand_number:                  # it opened, now 3-bet: folds ~57%
+                if p <= 0.04 and "raise" in valid:
+                    return "raise", s.max_raise
+                return cf(p <= 0.30)
+            if self.limped == s.hand_number:                  # limped, now raised: folds ~75%
+                return cf(p <= 0.20)
+            if eff > 40:                                      # big blind vs an open
+                if p <= 0.17:
+                    return to(3 * (s.to_call + bb))
+                return cf(p <= 0.43)
+            if eff > 15 and p <= 0.05:
+                return to(3 * (s.to_call + bb))
+            return cf(p <= 0.52)
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        i = {3: 0, 4: 1, 5: 2}.get(len(s.board), 0)
+        left = min(s.your_stack, s.opponent_stacks[0] + s.to_call)
+        def size(over):
+            x = (1.3 if over else 0.6) * s.pot
+            return ("raise", s.max_raise) if x >= 0.6 * left and "raise" in valid else to(x)
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            freq = (0.77, 0.75, 0.88)[i]
+            air = freq * (0.85 if not self.honest else 0.4)
+            if self.rtight and i == 2:
+                air = 0.20
+            if strong or made and r < freq or r < air:
+                self.bet_at = (s.hand_number, len(s.board))
+                return size(self.rng.random() < (0.71, 0.62, 0.54)[i])
+            return "check", 0
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        allin = s.opponent_stacks[0] == 0
+        if self.rejam and self.bet_at == (s.hand_number, len(s.board)) and not allin:
+            if strong or r < 0.08:                            # its bet got raised: re-raises value, rarely air
+                return size(True)
+            return cf(made and r < 0.45)
+        if allin or s.to_call >= 0.6 * s.your_stack:
+            if self.jamcall:
+                return cf(strong or made and r < 0.7 or r < 0.55)
+            return cf(strong or made and r < 0.40 * (1 if not self.honest else 0.7) or r < 0.08)
+        if frac < 0.75:                                       # small/medium bets: raises ~75%
+            if strong or made and r < 0.6 or r < 0.55 * bl:
+                return size(True)
+            return cf(made or r < 0.15)
+        if strong and r < 0.7 or r < 0.30 * bl:              # big bets: raises ~50%, folds ~33%
+            return size(True)
+        return cf(strong or made and r < 0.55)
+
+
+class AquaBot(Rule):
+    """Aqua2 model from 3070 public HU hands (Aqua2 S16 947 + Aquaponic S15 2123, same engine). Button never limps:
+    opens 2.3bb ~70% deep (2.0bb ~76% at 15-40bb), <=15bb jams ~55%. BB over a limp checks ~85%, iso-raises to 3.5bb.
+    BB vs an open calls ~69%, 3-bets ~12%, folds ~19%. Opens then folds ~62% to a 3-bet. Postflop passive: bets flop
+    28% (mostly 1/3 pot) / turn 22% (~60% pot) / river 13%, traps strong hands (check-call down 41-45% two pair+).
+    Raises were two pair+ 90%. Folds ~60% to bets (flop half-pot 64-69%, flop big 75-81%, turn ~55%, river ~50%).
+    sticky: calls more (adapting)."""
+
+    def __init__(self, seed, sticky=False):
+        super().__init__(shove=0.55, call=0.25, open_=0.70, deep_bb=15, seed=seed)
+        self.sticky, self.opened = sticky, None
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown, strong_class
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid, r = s.valid_actions, self.rng.random()
+        def to(x):
+            return ("raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))) if "raise" in valid \
+                else ("call", 0) if "call" in valid else ("check", 0)
+        def cf(ok):
+            return ("call", 0) if ok and "call" in valid else ("check", 0) if "check" in valid else ("fold", 0)
+        def jam():
+            return ("raise", s.max_raise) if "raise" in valid else cf(True)
+        k = 0.12 if self.sticky else 0.0
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            if s.opponent_stacks[0] == 0 or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return cf(p <= (0.15 if eff > 40 else 0.25 if eff > 15 else 0.40) + k / 2)
+            if s.to_call == bb // 2:                          # button, first in: open or fold, never limps
+                if eff <= 15:
+                    if p <= 0.55:
+                        return jam()
+                    return ("fold", 0)
+                if p <= (0.70 if eff > 40 else 0.76):
+                    self.opened = s.hand_number
+                    return to((2.3 if eff > 40 else 2.0) * bb)
+                return ("fold", 0)
+            if not s.to_call:                                 # big blind over a limp
+                if eff <= 15 and p <= 0.40:
+                    return jam()
+                return to(3.5 * bb) if p <= 0.13 else ("check", 0)
+            if self.opened == s.hand_number:                  # opened, now 3-bet: folds ~62%
+                if p <= 0.03:
+                    return jam()
+                return cf(p <= 0.27 + k)
+            if eff <= 15:
+                return jam() if p <= 0.09 else cf(p <= 0.25)
+            if p <= 0.12:                                     # big blind vs an open
+                return to(3 * (s.to_call + bb))
+            return cf(p <= 0.81)
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        b = cards[2:]
+        strong = strong_class(cards[:2], b) is not None
+        good = not weak_showdown(cards[:2], b)
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card" and eval7.evaluate(cards) >> 24 > eval7.evaluate(b) >> 24
+        i = {3: 0, 4: 1, 5: 2}.get(len(s.board), 0)
+        left = min(s.your_stack, s.opponent_stacks[0] + s.to_call)
+        def size(x):
+            x = x * s.pot
+            return ("raise", s.max_raise) if x >= 0.6 * left and "raise" in valid else to(x)
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            sz = (0.33 if self.rng.random() < 0.76 else 0.6, 0.6, 0.9)[i]
+            if strong and r < (0.60, 0.60, 0.60)[i]:
+                return size(sz)
+            if good and r < (0.45, 0.35, 0.15)[i]:
+                return size(sz)
+            if made and r < (0.20, 0.12, 0.03)[i]:
+                return size(sz)
+            if not made and r < (0.22, 0.12, 0.07)[i]:
+                return size(sz)
+            return "check", 0
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        if s.opponent_stacks[0] == 0 or s.to_call >= 0.6 * s.your_stack:
+            return cf(strong or good and r < 0.35 + k)
+        if strong and r < 0.45 and "raise" in valid:
+            return size(1.0)
+        if good and frac < 0.75 and r < 0.06 and "raise" in valid:
+            return size(1.0)
+        if frac < 0.45:
+            return cf(strong or good and r < 0.95 or made and r < 0.55 + k or r < 0.28 + k)
+        if frac < 0.75:
+            return cf(strong or good and r < 0.85 + k or made and r < 0.30 + k or r < 0.07 + k / 2)
+        return cf(strong or good and r < 0.70 + k or made and r < 0.18 + k or r < 0.03)
+
+
+class PhineasBot(Rule):
+    """Phineas-IV model from 3663 public HU hands (69 matches, S12-S16; S15-S16 602 hands agree). Button opens 2.5bb
+    ~47% / limps ~45% / folds ~7% deep (mid: limps 60%, jams 6%; <=15bb folds 33%, jams 8%). BB over a limp checks
+    ~59%, raises to 2.5bb ~37%. BB vs an open folds ~42%, calls ~37%, 3-bets ~15% (to ~2.6x), jams ~5% (mid 9%).
+    Folds ~55% of opens to a 3-bet, ~63% of limps to a raise. Postflop bets flop 52% / turn 40% / river 40%, sizes
+    50-75% pot (big 20-40%). Its raises were two pair+ 84% at showdown; river 45-75% bets made 91%, river big bets /
+    jams polar (35% air). Facing bets: calls small ~78%, medium ~50%, big ~45%, overbets ~35%.
+    sticky: calls big bets more (adapting)."""
+
+    def __init__(self, seed, sticky=False, giveup=False):
+        super().__init__(shove=0.40, call=0.25, open_=0.47, deep_bb=15, seed=seed)
+        self.sticky, self.limped, self.opened = sticky, None, None
+        # giveup (2026-11-28 QF read): after betting the flop and checking a turn that checks through, it folds 65% to
+        # river bets (13 of 20): weak made hands call 35%, air 10%
+        self.giveup, self.fbet, self.tact = giveup, None, None
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown, strong_class
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid, r = s.valid_actions, self.rng.random()
+        def to(x):
+            return ("raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))) if "raise" in valid \
+                else ("call", 0) if "call" in valid else ("check", 0)
+        def cf(ok):
+            return ("call", 0) if ok and "call" in valid else ("check", 0) if "check" in valid else ("fold", 0)
+        def jam():
+            return ("raise", s.max_raise) if "raise" in valid else cf(True)
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            if s.opponent_stacks[0] == 0 or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return cf(p <= (0.15 if eff > 40 else 0.25 if eff > 15 else 0.40) + (0.05 if self.sticky else 0))
+            if s.to_call == bb // 2:                          # button, first in
+                if eff <= 15:
+                    if p <= 0.08:
+                        return jam()
+                    if p > 0.67:
+                        return ("fold", 0)
+                elif eff <= 40 and p <= 0.06:
+                    return jam()
+                if p > 0.93:
+                    return ("fold", 0)
+                if p <= 0.25 or r < (0.30 if eff > 40 else 0.05):
+                    self.opened = s.hand_number
+                    return to((3.8 if eff <= 15 else 2.5) * bb)
+                self.limped = s.hand_number
+                return ("call", 0)
+            if not s.to_call:                                 # big blind over a limp
+                if eff <= 40 and p <= 0.06:
+                    return jam()
+                if p <= 0.28 or r < 0.10:
+                    return to(2.5 * bb)
+                return ("check", 0)
+            if self.opened == s.hand_number:                  # opened, now 3-bet: folds ~55%
+                if p <= 0.05:
+                    return jam() if eff <= 40 or r < 0.3 else to(2.3 * (s.to_call + 2.5 * bb))
+                return cf(p <= 0.21)
+            if self.limped == s.hand_number:                  # limped, now raised: folds ~63% deep
+                if p <= 0.28 and r < 0.15:
+                    return jam() if eff <= 40 else to(3 * s.to_call + bb)
+                return cf(p <= (0.50 if eff > 40 else 0.55))
+            if eff <= 40 and p <= (0.08 if eff > 15 else 0.12):
+                return jam()
+            if eff > 15 and (p <= 0.10 or 0.30 < p <= 0.35):  # big blind vs an open: 3-bets ~15% (polar)
+                return to(2.6 * (s.to_call + bb))
+            return cf(p <= (0.58 if eff > 15 else 0.34))
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        b = cards[2:]
+        strong = strong_class(cards[:2], b) is not None
+        good = not weak_showdown(cards[:2], b)                 # top pair / overpair or better
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card" and eval7.evaluate(cards) >> 24 > eval7.evaluate(b) >> 24
+        i = {3: 0, 4: 1, 5: 2}.get(len(s.board), 0)
+        left = min(s.your_stack, s.opponent_stacks[0] + s.to_call)
+        def size(x):
+            x = x * s.pot
+            return ("raise", s.max_raise) if x >= 0.6 * left and "raise" in valid else to(x)
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            big = self.rng.random() < (0.20, 0.38, 0.40)[i]
+            if strong:
+                if r < (0.90, 0.85, 0.80)[i]:
+                    return size(0.9 if big else 0.62)
+                return "check", 0
+            if good and r < (0.80, 0.65, 0.50)[i]:
+                return size(0.9 if big and i < 2 else 0.62)
+            if made and r < (0.50, 0.30, 0.15)[i]:
+                return size(0.62)
+            if not made and r < (0.42, 0.28, 0.25)[i]:     # air: flop medium, later big (river polar)
+                return size(0.62 if i == 0 else 0.9 if i == 1 else 1.0)
+            return "check", 0
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        k = 0.15 if self.sticky else 0.0
+        if i == 1:
+            self.tact = s.hand_number                     # it faced a turn bet: not a checked-through turn
+        if self.giveup and i == 2 and self.fbet == s.hand_number and self.tact != s.hand_number and not strong \
+                and s.to_call < 0.6 * s.your_stack:
+            return cf(good and r < 0.6 or made and r < 0.35 or r < 0.10)
+        if s.opponent_stacks[0] == 0 or s.to_call >= 0.6 * s.your_stack:
+            return cf(strong or good and r < 0.5 + k)
+        if strong and r < (0.55 if frac < 0.75 else 0.30) and "raise" in valid:
+            return size(1.0)
+        if good and frac < 0.75 and r < 0.12 and "raise" in valid:
+            return size(1.0)
+        if not made and r < 0.03 and "raise" in valid:
+            return size(1.0)
+        riv = 0.6 if i == 2 else 1.0                    # the river calls less with weak hands
+        if frac < 0.45:
+            return cf(made or r < 0.70 * riv)
+        if frac < 0.75:
+            return cf(good or made and r < 0.85 * riv + k or r < 0.35 * riv)
+        if frac <= 1.1:
+            return cf(strong or good and r < 0.97 or made and r < 0.85 * riv + k or r < 0.30 * riv)
+        return cf(strong or good and r < 0.85 + k or made and r < 0.50 * riv + k or r < 0.12 * riv)
+
+
+class PhineasGiveup(PhineasBot):
+    """PhineasBot plus the QF give-up read (see PhineasBot.giveup): records its own flop and turn bets."""
+
+    def __init__(self, seed, sticky=False):
+        super().__init__(seed, sticky=sticky, giveup=True)
+
+    def __call__(self, s):
+        out = super().__call__(s)
+        if s.phase != "preflop" and not s.to_call and out[0] == "raise":
+            if len(s.board) == 3:
+                self.fbet = s.hand_number
+            elif len(s.board) == 4:
+                self.tact = s.hand_number
+        return out
+
+
+class ApexBot(Rule):
+    """Apex model from 579 public HU hands (16 challenges since 2026-11-17, incl. S16 R1-R6; 989 older hands agree).
+    Button limps ~72% and opens ~28% (3bb deep / 2.2bb mid), almost never folds; <=15bb jams ~8%. Big blind
+    min-raises every limp (to 2bb), vs an open calls ~80% / 3-bets ~16% / folds ~5%. Calls every 3-bet of its open,
+    folds ~63% (deep) / ~42% (mid) of limps to a raise. Postflop bets flop 55% / turn 31% / river 22%, polar sizes:
+    under 45% pot or overbet/jam. Its overbets and jams were pair+ at every showdown (30/30; flop jams with any pair).
+    Facing bets it calls small ones ~85%, folds big ones ~60-70% (river 75%+ pot: 16/21 folds).
+    sticky: the version that calls big bets more (adapting)."""
+
+    def __init__(self, seed, sticky=False):
+        super().__init__(shove=0.40, call=0.25, open_=0.28, deep_bb=15, seed=seed)
+        self.sticky, self.limped, self.opened = sticky, None, None
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid, r = s.valid_actions, self.rng.random()
+        def to(x):
+            return ("raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))) if "raise" in valid \
+                else ("call", 0) if "call" in valid else ("check", 0)
+        def cf(ok):
+            return ("call", 0) if ok and "call" in valid else ("check", 0) if "check" in valid else ("fold", 0)
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            if s.opponent_stacks[0] == 0 or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return cf(p <= (0.30 if self.sticky else 0.25))
+            if s.to_call == bb // 2:                          # button, first in
+                if eff <= 15 and p <= 0.08 and "raise" in valid:
+                    return "raise", s.max_raise
+                if p <= 0.28:
+                    self.opened = s.hand_number
+                    return to((3.0 if eff > 40 or eff <= 15 else 2.2) * bb)
+                if p <= 0.99:
+                    self.limped = s.hand_number
+                    return ("call", 0)
+                return ("fold", 0)
+            if not s.to_call:                                 # big blind over a limp: min-raises always
+                if eff <= 40 and p <= 0.10 and "raise" in valid and r < 0.5:
+                    return "raise", s.max_raise
+                return to(2 * bb)
+            if self.opened == s.hand_number:                  # opened, now 3-bet: calls ~always
+                if p <= 0.03 and "raise" in valid:
+                    return "raise", s.max_raise
+                return cf(True)
+            if self.limped == s.hand_number:                  # limped, now raised: folds 63% deep / 42% mid
+                return cf(p <= (0.55 if eff > 40 else 0.66) + (0.08 if self.sticky else 0))
+            if eff <= 15 and p <= 0.06 and "raise" in valid:
+                return "raise", s.max_raise
+            if p <= 0.16 and eff > 15:                        # big blind vs an open
+                return to(3 * (s.to_call + bb))
+            return cf(p <= 0.95)
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        i = {3: 0, 4: 1, 5: 2}.get(len(s.board), 0)
+        left = min(s.your_stack, s.opponent_stacks[0] + s.to_call)
+        def size(x):
+            x = x * s.pot
+            return ("raise", s.max_raise) if x >= 0.6 * left and "raise" in valid else to(x)
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            if strong:                                        # value: overbet / jam (flop jams ~1 in 3)
+                if r < (0.85, 0.60, 0.55)[i]:
+                    if i == 0 and self.rng.random() < 0.35:
+                        return "raise", s.max_raise
+                    return size(1.3)
+                return size(0.33) if r < 0.92 else ("check", 0)
+            if made and r < (0.60, 0.35, 0.12)[i]:
+                return size(1.3) if i == 0 and self.rng.random() < 0.35 else size(0.33)
+            if r < (0.40, 0.18, 0.08)[i]:                      # air: small stabs only
+                return size(0.33)
+            return "check", 0
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        if s.opponent_stacks[0] == 0 or s.to_call >= 0.6 * s.your_stack:
+            return cf(strong or made and r < (0.35 if self.sticky else 0.2))
+        if strong and r < 0.25 and "raise" in valid:
+            return size(1.3)
+        if frac < 0.45:
+            return cf(made or r < 0.65)
+        if frac < 0.75:
+            return cf(made or r < 0.25)
+        k = 0.15 if self.sticky else 0.0
+        if i == 2:
+            return cf(strong or made and r < 0.15 + k)
+        return cf(strong or made and r < 0.40 + k or r < 0.05)
+
+
+class MotoBot(Rule):
+    """MOTONAKA model from 1936 public HU hands (33 challenges since 2026-11-14, incl. S16 R1-R4). Button opens 2.5bb
+    ~84% deep / ~79% mid, limps ~10%, folds the rest (<=15bb: limps 55%, jams 20%); big blind checks ~79% of limps and
+    raises 4bb with the rest, vs an open calls 61% deep / 72% mid / 85% short and almost never 3-bets; folds ~72% to
+    3-bets and every deep raise of its limp. Postflop it bets ~40% when first or checked to, mostly small (<45% pot:
+    flop 62%, turn/river ~89%), and its river bets are value (no air in 130 showdowns). It almost never raises. Facing
+    bets it folds the flop a lot (55% vs half pot, 82% vs pot) but calls the turn ~60-80% and the river ~60%.
+    sticky: the version that calls more (adapting)."""
+
+    def __init__(self, seed, sticky=False):
+        super().__init__(shove=0.40, call=0.20, open_=0.84, deep_bb=15, seed=seed)
+        self.sticky, self.limped, self.opened = sticky, None, None
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid, r = s.valid_actions, self.rng.random()
+        def to(x):
+            return ("raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))) if "raise" in valid \
+                else ("call", 0) if "call" in valid else ("check", 0)
+        def cf(ok):
+            return ("call", 0) if ok and "call" in valid else ("check", 0) if "check" in valid else ("fold", 0)
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            if s.opponent_stacks[0] == 0 or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return cf(p <= (0.28 if self.sticky else 0.22))
+            if s.to_call == bb // 2:                          # button, first in
+                if eff <= 15:
+                    if p <= 0.20 and "raise" in valid:
+                        return "raise", s.max_raise
+                    if p <= 0.36:
+                        self.opened = s.hand_number
+                        return to(2.5 * bb)
+                    if p <= 0.91:
+                        self.limped = s.hand_number
+                        return ("call", 0)
+                    return ("fold", 0)
+                if p <= (0.84 if eff > 40 else 0.79):
+                    self.opened = s.hand_number
+                    return to(2.5 * bb)
+                if p <= 0.93:
+                    self.limped = s.hand_number
+                    return ("call", 0)
+                return ("fold", 0)
+            if not s.to_call:                                 # big blind over a limp
+                if eff <= 15:
+                    return ("raise", s.max_raise) if p <= 0.41 and "raise" in valid else ("check", 0)
+                return to(4 * bb) if p <= (0.21 if eff > 40 else 0.28) else ("check", 0)
+            if self.opened == s.hand_number:                  # opened, now 3-bet: folds ~72%
+                if p <= 0.04 and "raise" in valid:
+                    return "raise", s.max_raise
+                return cf(p <= (0.30 if self.sticky else 0.24))
+            if self.limped == s.hand_number:                  # limped, now raised
+                return cf(eff <= 15 or p <= 0.05)
+            if eff <= 15 and p <= 0.03 and "raise" in valid:
+                return "raise", s.max_raise
+            c = 0.61 if eff > 40 else 0.72 if eff > 15 else 0.85
+            return cf(p <= c + (0.08 if self.sticky else 0))
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        board = cards[2:]
+        t, bt = eval7.evaluate(cards) >> 24, eval7.evaluate(board) >> 24
+        weak = weak_showdown(cards[:2], board)
+        k = 0 if t >= 2 and t > bt and not weak else 1 if not weak else 2 if t > bt else 3   # strong / top pair / weak / air
+        i = {3: 0, 4: 1, 5: 2}.get(len(s.board), 0)
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            f = ((0.8, 0.6, 0.45, 0.25), (0.85, 0.65, 0.35, 0.12), (0.85, 0.6, 0.1, 0.0))[i][k]
+            if r < f:
+                small = self.rng.random() < (0.62, 0.88, 0.89)[i]
+                return to((0.33 if small else 0.6) * s.pot)
+            return "check", 0
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        sz = 0 if frac < 0.45 else 1 if frac < 0.75 else 2
+        if k == 0 and r < 0.03 and "raise" in valid:
+            return to(3 * s.to_call + s.pot)
+        call = {0: ((1, 1, .95), (.95, .6, .15), (.5, .2, .04)),        # flop: [hand][size]
+                1: ((1, 1, 1), (1, .9, .6), (.8, .45, .25)),
+                2: ((1, 1, 1), (1, .95, .75), (.6, .5, .3))}[i][min(k, 2)]
+        ok = r < call[sz] if k < 3 else r < ((.4, .12, .03), (.35, .15, .08), (.12, .05, .02))[i][sz]
+        if self.sticky and not ok:
+            ok = self.rng.random() < 0.2
+        return cf(ok)
+
+
+class DT13Bot(Rule):
+    """Deep_Thought-v13 model from its 2 public S16 HU matches (128 hands, 2026-11-24): a nit. Big blind folds ~95% to
+    any open (2bb or 3.5bb), 3-bets ~4%; button folds ~70% deep, opens 2bb ~22%, limps ~5% (mid stacks limps ~20%);
+    folds to 3-bets (2/2). Postflop passive: bets first ~15-25% (mostly value, 50-75% pot), check-raises strong hands,
+    folds ~55% to overbets but calls down any decent pair (called jams with top pair). sticky: calls more."""
+
+    def __init__(self, seed, sticky=False, tight=False, r4=False, r5=False):
+        super().__init__(shove=0.10, call=0.10, open_=0.22, deep_bb=15, seed=seed)
+        self.sticky, self.flag = sticky, (None, None)
+        self.r5 = r5                                 # + S16 R5 vs Turing (89 hands): button opens ~45-50% (2bb), small bets get called
+        r4 = r4 or r5
+        self.r4 = r4                                 # + S16 R4 (248 hands): <=15bb never jams (0/12), BB folds 92%; limp-fold 5/5
+        tight = tight or r4
+        self.tight = tight                           # + S16 R3 (184 hands): BB folded 55/57 deep+mid opens
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        hole = "".join(map(str, s.hole_cards))
+        valid = s.valid_actions
+        r = self.rng.random()
+        def to(x):
+            return "raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))
+        def call_or_fold(ok):
+            return ("call", 0) if ok and "call" in valid else ("fold", 0)
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            bb = big_blind(s.action_history, 100)
+            eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+            prev = self.flag[1] if self.flag[0] == s.hand_number else None
+            if s.opponent_stacks[0] == 0 or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return call_or_fold(p <= (0.14 if self.sticky else 0.10))
+            if s.to_call == bb // 2:                         # button, first in
+                if eff <= 15:
+                    return ("raise", s.max_raise) if p <= (0.03 if self.r4 else 0.12) and "raise" in valid else ("fold", 0)
+                op, lp = (0.22, 0.27) if eff > 40 else (0.26, 0.47)
+                if self.r5:
+                    op, lp = (0.48, 0.60) if eff > 40 else (0.42, 0.54)
+                if p <= op and "raise" in valid:
+                    self.flag = (s.hand_number, "open")
+                    return to(2 * bb)
+                if p <= lp:
+                    self.flag = (s.hand_number, "limp")
+                    return ("call", 0)
+                return ("fold", 0)
+            if prev in ("open", "3bet"):                     # our raise was re-raised (2/2 folds)
+                if p <= 0.03 and "raise" in valid:
+                    return "raise", s.max_raise
+                return call_or_fold(p <= (0.08 if self.sticky else 0.05) or prev == "3bet" and p <= 0.04)
+            if prev == "limp":                               # limped, then iso-raised
+                if p <= 0.03 and "raise" in valid:
+                    return "raise", s.max_raise
+                return call_or_fold(p <= (((0.07 if self.sticky else 0.04)) if self.r4 else 0.10))
+            if not s.to_call:                                # big blind over a limp
+                if eff <= 40 and p <= 0.20 and "raise" in valid:
+                    self.flag = (s.hand_number, "open")
+                    return to(3 * bb)
+                return "check", 0
+            if eff <= 15:                                    # big blind vs an open
+                return call_or_fold(p <= ((0.12 if self.sticky else 0.08) if self.r4 else 0.20))
+            if p <= (0.025 if self.tight else 0.04) and "raise" in valid:
+                self.flag = (s.hand_number, "3bet")
+                return to(2.6 * (s.to_call + bb))
+            return call_or_fold(p <= ((0.07 if self.sticky else 0.05) if self.tight else (0.10 if self.sticky else 0.08)))
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        made = eval7.handtype(eval7.evaluate(cards)) != "High Card"
+        strong = not weak_showdown(cards[:2], cards[2:])
+        i = {3: 0, 4: 1, 5: 2}.get(len(s.board), 0)
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            if strong and r < 0.45 or made and r < 0.12 or r < 0.04:
+                return to((0.5 if self.rng.random() < 0.5 else 0.7) * s.pot)
+            return "check", 0
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        st = 0.15 if self.sticky else 0.0
+        if strong and "raise" in valid and r < 0.35 and i < 2 and s.opponent_stacks[0]:
+            return to(3 * s.to_call + (s.pot - s.to_call))
+        if frac < 0.45:
+            ok = made or r < (0.45 if self.r5 else 0.35) + st
+        elif frac < 0.8:
+            ok = strong or made and r < 0.75 + st or r < 0.12 + st
+        elif frac <= 1.2:
+            ok = strong or made and r < 0.55 + st or r < 0.06
+        else:
+            ok = strong and r < 0.9 or made and r < 0.40 + st or r < 0.03
+        return call_or_fold(ok)
+
 def decider(name, seed):
     from bot.chipzen.adapter import Decider, v8_engine
     from bot.engine import Engine
-    if name == "v8":
+    if name in ("chipzen_live", "uhbot_v1"):
+        from bot.chipzen.adapter import profile_engine
+        e = profile_engine("v8" if name == "chipzen_live" else name)
+    elif name == "v8":
         e = v8_engine()
     elif name.startswith("v8wr"):                  # the live config (wide_3bet + reraise_defend); v8wr+m5: short-stack
         flags = name.split("+")[0][4:]           # v8wra: + aggro_defend, v8wraj: + deep_jam; v8wra+a50: from 50%
@@ -667,6 +1566,8 @@ def decider(name, seed):
                 e.passive_bluff = int(part[2:]) / 100
             elif part[0] == "Z":                     # +Z30: passive_read on at a 30% shrunk postflop bet/raise share
                 e.passive_on = int(part[1:]) / 100
+            elif part[0] == "D":                     # +D35: deep_jam treats their jam range as at least the top 35%
+                e.deepjam_floor = int(part[1:]) / 100
             elif part[:2] == "Ls":                   # +Ls2: short-stack value skew 2 (their betting range leans strong)
                 e.short_value_skew = float(part[2:])
             elif part in ("w", "F", "S", "T", "A") or part[:1] == "X":
@@ -717,6 +1618,22 @@ def decider(name, seed):
                 e.iso_more = int(part[1:]) / 100
             elif part[0] == "K":                     # +K50: steal moves 50% of button fold/limp to the open
                 e.steal = int(part[1:]) / 100
+            elif part[:2] == "Gb":                   # +Gb8: commit_guard acts on groups >= 8 (default 9)
+                e.commit_bkt = int(part[2:])
+            elif part[0] == "G":                     # +G100: commit_guard 1.00 (bluff-raises leave >= 1 pot behind)
+                e.commit_guard = int(part[1:]) / 100
+            elif part[0] == "H":                     # +H55: over an open, hands under 55% equity vs random never jam
+                e.open_jam_eq = int(part[1:]) / 100
+            elif part[:2] in ("Uv", "Ub"):           # +Uv100/+Ub100: giveup_val / giveup_bluff 1.00
+                setattr(e, {"Uv": "giveup_val", "Ub": "giveup_bluff"}[part[:2]], int(part[2:]) / 100)
+            elif part[:2] in ("Rg", "Rc", "Rl", "Rt"):  # +Rg100/+Rc40/+Rl1/+Rt150: risk_guard/commit/lvl/trust
+                v = int(part[2:])
+                setattr(e, {"Rg": "risk_guard", "Rc": "risk_commit", "Rl": "risk_lvl", "Rt": "risk_trust"}[part[:2]],
+                        v if part[:2] == "Rl" else v / 100)
+            elif part[:2] in ("Bo", "Bf", "Bm", "Bl"):  # +Bo50/+Bf50/+Bm1/+Bl1: bait_on/flat/mode/lvl (sim tokens)
+                v = int(part[2:])
+                setattr(e, {"Bo": "bait_on", "Bf": "bait_flat", "Bm": "bait_mode", "Bl": "bait_lvl"}[part[:2]],
+                        v / 100 if part[:2] in ("Bo", "Bf") else v)
             elif part[0] == "e":                     # +e40: 4-bet a wide (normal-size) 3-bet at 40% equity
                 e.wide3_eq = int(part[1:]) / 100
     elif name.startswith("v8w"):                   # + the wide_3bet read; v8w50 = 4-bet at 50% equity
@@ -779,12 +1696,98 @@ def decider(name, seed):
         return EvmBot(seed)
     elif name == "evmA":                          # EvmBot that 3-bets 20% and folds to 3-bets only 60% (adapting)
         return EvmBot(seed, three=0.20, f3=0.60)
+    elif name == "tur":                           # Turing model (TuringBot)
+        return TuringBot(seed)
+    elif name == "turS":                          # TuringBot that bluffs less and calls the flop more (stickier)
+        return TuringBot(seed, air=0.18, fold_flop=0.40)
+    elif name == "alex":                          # ALEXANDRA model (AlexBot)
+        return AlexBot(seed)
+    elif name == "alexS":                         # AlexBot that adapts: size-blind calls, folds ~65% to 3-bets
+        return AlexBot(seed, sticky=True)
+    elif name == "typ":                           # typeshii model (TypeBot)
+        return TypeBot(seed)
+    elif name == "typS":                          # TypeBot that adapts: calls more postflop
+        return TypeBot(seed, sticky=True)
+    elif name == "alex3":                         # AlexBot + S16 R1 short-stack button folds (~80% at <=15bb)
+        return AlexBot(seed, short_fold=True)
+    elif name == "alex3S":
+        return AlexBot(seed, sticky=True, short_fold=True)
+    elif name == "alex4":                         # alex3 + S16 R2: flop bets ~pot half the time
+        return AlexBot(seed, short_fold=True, big_flop=True)
+    elif name == "alex4S":
+        return AlexBot(seed, sticky=True, short_fold=True, big_flop=True)
+    elif name == "typ2":                          # TypeBot + S16 R2 vs UHbot: jams vs 3-bets, folds more, short any-two jams
+        return TypeBot(seed, recent=True)
+    elif name == "typ2S":
+        return TypeBot(seed, sticky=True, recent=True)
+    elif name == "typ3":                          # typ2 + S16 R3: jams strong hands over turn/river bets sometimes
+        return TypeBot(seed, recent=True, raises=True)
+    elif name == "typ3S":
+        return TypeBot(seed, sticky=True, recent=True, raises=True)
+    elif name == "aqua":                          # Aqua2 model (AquaBot), public replays 2026-11-27
+        return AquaBot(seed)
+    elif name == "aquaS":                         # AquaBot that calls more (adapting)
+        return AquaBot(seed, sticky=True)
+    elif name == "phin":                          # Phineas-IV model (PhineasBot), public replays 2026-11-27
+        return PhineasBot(seed)
+    elif name == "phinS":                         # PhineasBot that calls big bets more (adapting)
+        return PhineasBot(seed, sticky=True)
+    elif name == "phinG":                         # PhineasBot + QF give-up read (folds river after turn x/x)
+        return PhineasGiveup(seed)
+    elif name == "phinGS":
+        return PhineasGiveup(seed, sticky=True)
+    elif name == "apex":                          # Apex model (ApexBot), public replays 2026-11-26
+        return ApexBot(seed)
+    elif name == "apexS":                         # ApexBot that calls big bets more (adapting)
+        return ApexBot(seed, sticky=True)
+    elif name == "moto":                          # MOTONAKA model (MotoBot), public replays 2026-11-25
+        return MotoBot(seed)
+    elif name == "motoS":                         # MotoBot that calls more (adapting)
+        return MotoBot(seed, sticky=True)
+    elif name == "shadow":                        # Shadow model (ShadowBot), public replays 2026-11-25
+        return ShadowBot(seed)
+    elif name == "shadowH":                       # ShadowBot that bluffs about half as much
+        return ShadowBot(seed, honest=True)
+    elif name == "shadowJ":                       # + S16 R5: calls postflop all-ins light
+        return ShadowBot(seed, jamcall=True)
+    elif name == "shadowJH":
+        return ShadowBot(seed, honest=True, jamcall=True)
+    elif name == "shadowR":                       # + S16 R6 vs UHbot: re-raises over our raise are value
+        return ShadowBot(seed, jamcall=True, rejam=True)
+    elif name == "shadowRH":
+        return ShadowBot(seed, honest=True, jamcall=True, rejam=True)
+    elif name == "shadowRT":                      # shadowR + few river bluffs (river big bets at showdown 85% pair+)
+        return ShadowBot(seed, jamcall=True, rejam=True, rtight=True)
+    elif name == "shadowM":                       # shadowRT + 2bb opens (S16 R6-R7 replays)
+        return ShadowBot(seed, jamcall=True, rejam=True, rtight=True, mini=True)
+    elif name == "shadowRTH":
+        return ShadowBot(seed, honest=True, jamcall=True, rejam=True, rtight=True)
+    elif name == "dt13":                          # Deep_Thought-v13 model (DT13Bot)
+        return DT13Bot(seed)
+    elif name == "dt13S":                         # DT13Bot that calls more (adapting)
+        return DT13Bot(seed, sticky=True)
+    elif name == "dt13t":                         # DT13Bot + S16 R3: tighter big blind vs opens
+        return DT13Bot(seed, tight=True)
+    elif name == "dt13tS":
+        return DT13Bot(seed, sticky=True, tight=True)
+    elif name == "dt13r":                         # DT13Bot + S16 R3/R4: tight BB, never jams short, folds limps to raises
+        return DT13Bot(seed, r4=True)
+    elif name == "dt13rS":
+        return DT13Bot(seed, sticky=True, r4=True)
+    elif name == "dt13v":                         # dt13r + S16 R5 vs Turing: wider button opens, calls small bets
+        return DT13Bot(seed, r5=True)
+    elif name == "dt13vS":
+        return DT13Bot(seed, sticky=True, r5=True)
     elif name == "cute":                           # cutewalrus model (CuteBot)
         return CuteBot(seed)
     elif name == "cute2":                           # cutewalrus model (CuteBot2)
         return CuteBot2(seed)
     elif name == "tide":                           # tidewater_rnr model (TideBot)
         return TideBot(seed)
+    elif name == "jarvis3":                        # Jarvis recalibrated on the full archive (JarvisBot3)
+        return JarvisBot3(seed)
+    elif name == "jarvis3S":                       # JarvisBot3 that continues 35% of opens vs a 3-bet (adapting)
+        return JarvisBot3(seed, cont3=0.35)
     elif name == "jarvis2":                        # the faithful Jarvis model (JarvisBot)
         return JarvisBot(seed)
     elif name == "jarvis":                         # Jarvis-like: opens 77% of buttons at 3x, never limps, folds 82%
@@ -802,10 +1805,10 @@ def decider(name, seed):
     return Decider(engine=e)
 
 
-F3_SEEDS = {"lilb": (13, 17), "jarvis": (14, 17), "jarvis2": (14, 17), "tide": (3, 12), "cute": (22, 32), "cute2": (22, 32), "auto": (3, 13), "auto2": (3, 13), "auto2L": (3, 13), "auto2W": (3, 13), "auto2T": (3, 13), "aliz": (12, 13), "alizT": (12, 13), "bp": (9, 17), "bpL": (9, 17), "bpS": (9, 17), "evm": (24, 30), "evmA": (24, 30)}                       # folds to our 3-bets, 3-bets faced
-FOLD_SEEDS = {"lilb": (39, 60)}                    # folds to our postflop bets, times faced
-AGGR_SEEDS = {"bp": (13, 60), "bpL": (13, 60), "bpS": (13, 60), "lilb": (2, 37), "aliz": (28, 53), "alizT": (28, 53),
-              "jarvis2": (8, 20), "evm": (14, 60), "evmA": (14, 60)}            # real postflop (bets/raises, actions) from our logged hands, as live loads them
+F3_SEEDS = {"aqua": (20, 30), "aquaS": (20, 30), "phin": (16, 30), "phinS": (16, 30), "phinG": (16, 30), "phinGS": (16, 30), "shadowM": (17, 30), "shadowRT": (17, 30), "shadowRTH": (17, 30), "shadow": (17, 30), "shadowH": (17, 30), "shadowJ": (17, 30), "shadowJH": (17, 30), "shadowR": (17, 30), "shadowRH": (17, 30), "lilb": (13, 17), "jarvis": (14, 17), "jarvis2": (14, 17), "tide": (3, 12), "cute": (22, 32), "cute2": (22, 32), "auto": (3, 13), "auto2": (3, 13), "auto2L": (3, 13), "auto2W": (3, 13), "auto2T": (3, 13), "aliz": (12, 13), "alizT": (12, 13), "bp": (9, 17), "bpL": (9, 17), "bpS": (9, 17), "evm": (24, 30), "evmA": (24, 30), "tur": (4, 8), "turS": (4, 8), "alex": (20, 24), "alexS": (20, 24), "alex3": (21, 25), "alex3S": (21, 25), "typ": (0, 3), "typS": (0, 3), "jarvis3": (53, 71), "jarvis3S": (53, 71), "alex4": (23, 27), "alex4S": (23, 27), "typ2": (2, 7), "typ2S": (2, 7), "typ3": (2, 7), "typ3S": (2, 7), "dt13": (2, 2), "dt13S": (2, 2), "dt13t": (2, 2), "dt13tS": (2, 2), "dt13r": (2, 2), "dt13rS": (2, 2), "dt13v": (2, 2), "dt13vS": (2, 2)}                       # folds to our 3-bets, 3-bets faced
+FOLD_SEEDS = {"aqua": (36, 60), "aquaS": (36, 60), "phin": (21, 60), "phinS": (21, 60), "phinG": (21, 60), "phinGS": (21, 60), "shadowM": (14, 60), "shadowRT": (14, 60), "shadowRTH": (14, 60), "shadow": (14, 60), "shadowH": (14, 60), "shadowJ": (14, 60), "shadowJH": (14, 60), "shadowR": (14, 60), "shadowRH": (14, 60), "lilb": (39, 60), "tur": (28, 50), "turS": (28, 50), "alex": (20, 50), "alexS": (20, 50), "alex3": (20, 50), "alex3S": (20, 50), "typ": (19, 30), "typS": (19, 30), "jarvis3": (22, 41), "jarvis3S": (22, 41), "alex4": (27, 60), "alex4S": (27, 60), "typ2": (31, 46), "typ2S": (31, 46), "typ3": (31, 46), "typ3S": (31, 46), "dt13": (11, 27), "dt13S": (11, 27), "dt13t": (11, 27), "dt13tS": (11, 27), "dt13r": (11, 27), "dt13rS": (11, 27), "dt13v": (11, 27), "dt13vS": (11, 27)}                    # folds to our postflop bets, times faced
+AGGR_SEEDS = {"aqua": (11, 60), "aquaS": (11, 60), "phin": (22, 60), "phinS": (22, 60), "phinG": (22, 60), "phinGS": (22, 60), "shadowM": (45, 60), "shadowRT": (45, 60), "shadowRTH": (45, 60), "shadow": (45, 60), "shadowH": (45, 60), "shadowJ": (45, 60), "shadowJH": (45, 60), "shadowR": (45, 60), "shadowRH": (45, 60), "bp": (13, 60), "bpL": (13, 60), "bpS": (13, 60), "lilb": (2, 37), "aliz": (28, 53), "alizT": (28, 53),
+              "jarvis2": (8, 20), "evm": (14, 60), "evmA": (14, 60), "tur": (22, 60), "turS": (22, 60), "alex": (17, 60), "alexS": (17, 60), "alex3": (17, 60), "alex3S": (17, 60), "typ": (31, 60), "typS": (31, 60), "jarvis3": (30, 60), "jarvis3S": (30, 60), "alex4": (17, 60), "alex4S": (17, 60), "typ2": (31, 60), "typ2S": (31, 60), "typ3": (31, 60), "typ3S": (31, 60), "dt13": (11, 60), "dt13S": (11, 60), "dt13t": (11, 60), "dt13tS": (11, 60), "dt13r": (11, 60), "dt13rS": (11, 60), "dt13v": (11, 60), "dt13vS": (11, 60)}            # real postflop (bets/raises, actions) from our logged hands, as live loads them
 SIZE_SEEDS = {"teller": ((10, 10), (0, 10)), "teller_rev": ((0, 10), (10, 10))}   # (weak, n) small, big
 
 

@@ -31,6 +31,20 @@ def v8_engine(wide_3bet=False, reraise_defend=False, aggro_defend=False, deep_ja
                   river_air=river_air, size_tell=size_tell, bet_more=bet_more)
 
 
+PROFILE_NAMES = ("v8", "uhbot_v1")
+
+
+def profile_engine(name="v8"):
+    """Independent Bot2 strategy, with the existing live profile as the default."""
+    if name not in PROFILE_NAMES:
+        raise ValueError(f"unknown Chipzen profile: {name}")
+    engine = v8_engine(wide_3bet=True, reraise_defend=True, aggro_defend=True,
+                       deep_jam=True, light_3bet=True)
+    if name == "uhbot_v1":
+        engine.light3_on = 0.65
+    return engine
+
+
 def threebet_seen(action_history, seat):
     """From a finished hand: (opponent 3-bet?, opponent faced our button open?) as (0/1, 0/1)."""
     pre = [a for a in action_history if isinstance(a, dict) and a.get("phase", "preflop") == "preflop"
@@ -374,7 +388,18 @@ TUNE_RANGES = {"light3_on": (0.5, 0.95), "betmore_on": (0.4, 0.9), "betmore_max"
                # the engine's postflop exploit scales (Engine.exploit): bluff share x, and fold -> call moved per street
                "x_bluff": (0.5, 1.5), "x_def_flop": (0.7, 3.0), "x_def_turn": (0.7, 3.0), "x_def_river": (0.7, 3.0),
                # passive_read (Engine.passive_on / passive_def / passive_bluff), opt-in per opponent
-               "passive_on": (0.0, 0.5), "passive_def": (0.3, 1.0), "passive_bluff": (0.2, 1.0)}
+               "passive_on": (0.0, 0.5), "passive_def": (0.3, 1.0), "passive_bluff": (0.2, 1.0),
+               # deep_jam: treat this bot's deep preflop jam range as at least this top share
+               "deepjam_floor": (0.0, 0.8),
+               # 2026-11-25 leak fixes (opt-in per opponent): bluff-raise commit guard, open-jam equity floor,
+               # short-stack value skew of their betting range
+               "commit_guard": (0.0, 2.0), "open_jam_eq": (0.0, 0.7), "short_value_skew": (0.0, 4.0),
+               # bait (Engine.bait_*): small bets / flat calls with strong hands vs hyper-aggressive bots, opt-in
+               "bait_on": (0.0, 1.0), "bait_flat": (0.0, 1.0), "bait_mode": (0, 1), "bait_lvl": (0, 1),
+               # risk_guard (Engine.risk_*): don't stack off with one pair or less without an over-bluff read, opt-in
+               "risk_guard": (0.0, 1.0), "risk_commit": (0.2, 1.0), "risk_lvl": (0, 2), "risk_trust": (1.0, 9.0),
+               # giveup (Engine.giveup_*): bet into a flop bettor that checks the turn / checks it through, opt-in
+               "giveup_val": (0.0, 1.0), "giveup_bluff": (0.0, 1.0)}
 EXPLOIT_TUNE = {"x_def_flop": "flop", "x_def_turn": "turn", "x_def_river": "river"}
 
 

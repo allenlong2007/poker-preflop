@@ -10,6 +10,7 @@ Run (keep the Mac awake and on AC for every fixture):
 
 Decisions are logged to output/chipzen/decisions.jsonl. The token is never printed.
 """
+import argparse
 import asyncio
 import logging
 import os
@@ -20,7 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from bot.chipzen.adapter import make_bot, v8_engine  # noqa: E402
+from bot.chipzen.adapter import PROFILE_NAMES, make_bot, profile_engine  # noqa: E402
 
 TOKEN_FILE = ROOT / "output" / "chipzen" / "token"
 
@@ -47,11 +48,20 @@ def private_dir(path):
 def main(argv):
     from chipzen import run_external_bot
 
-    if len(argv) != 1:
-        sys.exit(__doc__)
-    token = os.environ.get("CHIPZEN_TOKEN") or read_token()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bot_id")
+    parser.add_argument("--out", type=Path, default=ROOT / "output/chipzen")
+    parser.add_argument("--profile", choices=PROFILE_NAMES, default="v8")
+    args = parser.parse_args(argv)
+    output = args.out if args.out.is_absolute() else ROOT / args.out
+    if args.profile == "uhbot_v1" and output.resolve() == (ROOT / "output/chipzen").resolve():
+        parser.error("Bot2 requires a separate --out directory")
+    os.umask(0o077)
+    output = private_dir(output)
+    token_file = output / "token"
+    token = (os.environ.get("CHIPZEN_TOKEN") if args.profile == "v8" else None) or read_token(token_file)
     if not token.startswith("cz_extbot_"):
-        sys.exit(f"no token: put it in {TOKEN_FILE} (chmod 600) or $CHIPZEN_TOKEN")
+        sys.exit(f"no token: put it in {token_file} (chmod 600)")
     try:                                       # python.org builds ship no CA bundle; verification stays on
         import certifi
         os.environ.setdefault("SSL_CERT_FILE", certifi.where())
@@ -61,10 +71,11 @@ def main(argv):
     log = logging.getLogger("hubot.chipzen")
     while True:                                # the SDK gives up after a few failed reconnects; keep the seat alive
         try:
-            asyncio.run(run_external_bot(lambda: make_bot(log_dir=private_dir(ROOT / "output" / "chipzen"),
-                                                                      engine=v8_engine(wide_3bet=True, reraise_defend=True, aggro_defend=True, deep_jam=True, light_3bet=True)),
-                                         bot_id=argv[0], env="prod", token=token, client_name="hubot",
-                                         user_agent="hubot/8"))
+            asyncio.run(run_external_bot(
+                lambda: make_bot(log_dir=output, engine=profile_engine(args.profile)),
+                bot_id=args.bot_id, env="prod", token=token,
+                client_name="hubot" if args.profile == "v8" else "UHbot_v1",
+                user_agent="hubot/8" if args.profile == "v8" else "UHbot/1"))
             log.warning("lobby closed; reconnecting in 15s")
         except KeyboardInterrupt:
             raise

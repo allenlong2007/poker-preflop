@@ -522,3 +522,17 @@ def test_jam_limp_threshold_overrides_jam_wide_over_a_limp():
     e.jam_wide, e.jam_limp = 0.55, 0.40
     assert e.decide("bb", "Js7d", "", [[Act("btn", "call", 1.0)]], sample=False, stack=100.0).probs.get("all-in", 0) == 1.0
     assert e.decide("btn", "Js7d", "", [[]], sample=False, stack=100.0).probs.get("all-in", 0) < 0.5
+
+
+def test_independent_profiles_preserve_live_flags():
+    from bot.chipzen.adapter import profile_engine
+    live, second = profile_engine("v8"), profile_engine("uhbot_v1")
+    assert live.light3_on == .75
+    assert second.light3_on == .65
+    for name in ("wide_3bet", "reraise_defend", "aggro_defend", "deep_jam", "light_3bet"):
+        assert getattr(live, name) is True
+        assert getattr(second, name) is True
+    second.light3_on = .7
+    assert live.light3_on == .75
+    with pytest.raises(ValueError):
+        profile_engine("unknown")

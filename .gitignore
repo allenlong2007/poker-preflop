@@ -43,3 +43,4 @@ output/turn_river_check/raw/
 output/chipzen/
 chipzen.toml
 output/chipzen_sim/
+/output/chipzen2/
