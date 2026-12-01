@@ -54,8 +54,8 @@ def main(argv):
     parser.add_argument("--profile", choices=PROFILE_NAMES, default="v8")
     args = parser.parse_args(argv)
     output = args.out if args.out.is_absolute() else ROOT / args.out
-    if args.profile == "uhbot_v1" and output.resolve() == (ROOT / "output/chipzen").resolve():
-        parser.error("Bot2 requires a separate --out directory")
+    if args.profile != "v8" and output.resolve() == (ROOT / "output/chipzen").resolve():
+        parser.error("non-v8 profiles require a separate --out directory")
     os.umask(0o077)
     output = private_dir(output)
     token_file = output / "token"

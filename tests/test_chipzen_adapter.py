@@ -536,3 +536,10 @@ def test_independent_profiles_preserve_live_flags():
     assert live.light3_on == .75
     with pytest.raises(ValueError):
         profile_engine("unknown")
+
+
+def test_alexbot_profile_is_v8_plus_river_air_and_bet_more():
+    from bot.chipzen.adapter import profile_engine
+    live, alex = profile_engine("v8"), profile_engine("alexbot_v1")
+    assert not live.river_air and not live.bet_more
+    assert alex.river_air and alex.bet_more and alex.light3_on == live.light3_on

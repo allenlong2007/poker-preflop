@@ -100,11 +100,11 @@ if __name__ == "__main__":
     parser.add_argument("competition_id")
     parser.add_argument("bot_id")
     parser.add_argument("--out", type=Path, default=ROOT / "output/chipzen")
-    parser.add_argument("--profile", choices=("v8", "uhbot_v1"), default="v8")
+    parser.add_argument("--profile", choices=("v8", "uhbot_v1", "alexbot_v1"), default="v8")
     args = parser.parse_args()
     output = args.out if args.out.is_absolute() else ROOT / args.out
-    if args.profile == "uhbot_v1" and output.resolve() == (ROOT / "output/chipzen").resolve():
-        parser.error("Bot2 requires a separate --out directory")
+    if args.profile != "v8" and output.resolve() == (ROOT / "output/chipzen").resolve():
+        parser.error("non-v8 profiles require a separate --out directory")
     os.umask(0o077)
     output.mkdir(parents=True, exist_ok=True)
     output.chmod(0o700)

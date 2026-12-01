@@ -31,7 +31,7 @@ def v8_engine(wide_3bet=False, reraise_defend=False, aggro_defend=False, deep_ja
                   river_air=river_air, size_tell=size_tell, bet_more=bet_more)
 
 
-PROFILE_NAMES = ("v8", "uhbot_v1")
+PROFILE_NAMES = ("v8", "uhbot_v1", "alexbot_v1")
 
 
 def profile_engine(name="v8"):
@@ -42,6 +42,9 @@ def profile_engine(name="v8"):
                        deep_jam=True, light_3bet=True)
     if name == "uhbot_v1":
         engine.light3_on = 0.65
+    elif name == "alexbot_v1":                 # Alex_Bot: v8 + river_air (fold high card to a river raise) and
+        engine.river_air = True                # bet_more (bluff more vs bots that fold to postflop bets). Sim vs 10
+        engine.bet_more = True                 # S16 models 2026-11-29: neutral to +1.0 win%, worst -0.3 (bp)
     return engine
 
 
