@@ -1544,10 +1544,287 @@ class DT13Bot(Rule):
             ok = strong and r < 0.9 or made and r < 0.40 + st or r < 0.03
         return call_or_fold(ok)
 
+
+class StatBot(Rule):
+    """A heads-up model driven by a parameter dict fitted from public replay stats (S17 scouting, 2026-11-30).
+    Preflop shares are hand-strength thresholds (top p of hands). Postflop: four hand tiers (strong = two pair+ of
+    its own, good = top pair/overpair, made = any other pair above the board, air), a bet share per tier when first
+    to act, and a continue share per tier against small (<45% pot), medium (45-110%) and big (>110%) bets.
+    P keys (defaults in DEF): see DEF."""
+
+    DEF = dict(open_d=0.70, open_m=0.70, limp_d=0.0, limp_m=0.0, size_d=2.5, size_m=2.2, jam_s=0.40, limp_s=0.0,
+               bbiso=0.15, iso_to=3.5, bbdef_d=0.70, bbdef_m=0.65, bbdef_s=0.35, bb3_d=0.08, bb3_m=0.05, bbjam_m=0.0,
+               bbjam_s=0.15, x3=3.2, f3cont=0.45, f3jam=0.04, limpcont=0.45, calljam_d=0.12, calljam_m=0.20,
+               calljam_s=0.35,
+               bet=((0.85, 0.70, 0.45, 0.35), (0.80, 0.55, 0.30, 0.25), (0.75, 0.45, 0.15, 0.15)),  # flop/turn/river
+               bet_np=None,                                   # not-aggressor bet shares (None: bet * 0.6)
+               bsize=(0.6, 0.7, 0.8), raise_strong=0.30,
+               cont=((1.0, 0.95, 0.75, 0.40), (1.0, 0.85, 0.55, 0.20), (0.95, 0.65, 0.30, 0.08)))  # small/med/big
+
+    def __init__(self, seed, **P):
+        super().__init__(shove=0.4, call=0.2, open_=0.7, deep_bb=15, seed=seed)
+        self.P = dict(self.DEF, **P)
+        self.flag, self.aggr_hand = (None, None), None
+
+    def __call__(self, s):
+        from bot.engine import weak_showdown
+        from bot.chipzen.adapter import big_blind
+        import eval7
+        P, hole, valid, r = self.P, "".join(map(str, s.hole_cards)), s.valid_actions, self.rng.random()
+        def to(x):
+            return ("raise", max(min(s.min_raise, s.max_raise), min(s.max_raise, int(x)))) if "raise" in valid \
+                else ("call", 0) if "call" in valid else ("check", 0)
+        def cf(ok):
+            return ("call", 0) if ok and "call" in valid else ("check", 0) if "check" in valid else ("fold", 0)
+        def jam():
+            return ("raise", s.max_raise) if "raise" in valid else cf(True)
+        bb = big_blind(s.action_history, 100)
+        eff = min(s.your_stack, s.opponent_stacks[0]) / bb
+        dep = "d" if eff > 40 else "m" if eff > 15 else "s"
+        if s.phase == "preflop":
+            p = self.pct[self.INDEX[self.hand_class(self.parse(hole))]]
+            prev = self.flag[1] if self.flag[0] == s.hand_number else None
+            if s.opponent_stacks[0] == 0 or s.to_call > 0.5 * (s.your_stack + s.to_call) and s.to_call > 4 * bb:
+                return cf(p <= P["calljam_" + dep])
+            if s.to_call == bb // 2:                                  # button, first in
+                if dep == "s":
+                    if p <= P["jam_s"]:
+                        return jam()
+                    return ("call", 0) if p <= P["jam_s"] + P["limp_s"] else ("fold", 0)
+                o, l = (P["open_d"], P["limp_d"]) if dep == "d" else (P["open_m"], P["limp_m"])
+                if p <= o:
+                    self.flag = (s.hand_number, "open")
+                    return to(P["size_" + ("d" if dep == "d" else "m")] * bb)
+                if p <= o + l:
+                    self.flag = (s.hand_number, "limp")
+                    return ("call", 0)
+                return ("fold", 0)
+            o, l = (P["open_d"], P["limp_d"]) if dep == "d" else (P["open_m"], P["limp_m"])
+            if prev in ("open", "3bet"):                              # our raise was re-raised: f3cont / f3jam are
+                if p <= P["f3jam"] * o:                               # shares of its own opening range
+                    return jam()
+                return cf(p <= P["f3cont"] * (o if prev == "open" else P["bb3_" + dep] if dep != "s" else 1))
+            if prev == "limp":                                        # limped, then iso-raised: limpcont is a share
+                if p <= 0.03:                                         # of its limping range
+                    return jam()
+                return cf(p <= o + P["limpcont"] * l)
+            if not s.to_call:                                         # big blind over a limp
+                if p <= P["bbiso"]:
+                    self.flag = (s.hand_number, "open")
+                    return to(P["iso_to"] * bb)
+                return "check", 0
+            if dep != "d" and p <= P["bbjam_" + dep]:                  # big blind vs an open
+                return jam()
+            if dep != "s" and p <= P["bb3_" + dep]:
+                self.flag = (s.hand_number, "3bet")
+                return to(P["x3"] * (s.to_call + bb))
+            return cf(p <= P["bbdef_" + dep])
+        cards = [eval7.Card(c) for c in [hole[:2], hole[2:]] + ["".join(map(str, [b])) for b in s.board]]
+        b = cards[2:]
+        t, bt = eval7.evaluate(cards) >> 24, eval7.evaluate(b) >> 24
+        if t <= bt:
+            tier = 3
+        elif t >= 2:
+            tier = 0
+        else:
+            tier = 2 if weak_showdown(cards[:2], b) else 1
+        i = {3: 0, 4: 1, 5: 2}.get(len(s.board), 0)
+        left = min(s.your_stack, s.opponent_stacks[0] + s.to_call)
+        def size(x):
+            x = x * s.pot
+            return ("raise", s.max_raise) if x >= 0.6 * left and "raise" in valid else to(x)
+        if not s.to_call:
+            if "raise" not in valid:
+                return "check", 0
+            me_aggr = self.aggr_hand == s.hand_number or self.flag[0] == s.hand_number and self.flag[1] in ("open", "3bet")
+            tab = P["bet"] if me_aggr else (P["bet_np"] or tuple(tuple(x * 0.6 for x in row) for row in P["bet"]))
+            if r < tab[i][tier]:
+                self.aggr_hand = s.hand_number
+                return size(P["bsize"][i])
+            return "check", 0
+        frac = s.to_call / max(1, s.pot - s.to_call)
+        if tier == 0 and r < P["raise_strong"] and "raise" in valid and s.opponent_stacks[0]:
+            self.aggr_hand = s.hand_number
+            return size(1.0)
+        tab = P["cont_st"][i] if P.get("cont_st") else P["cont"]
+        c = tab[0 if frac < 0.45 else 1 if frac <= 1.1 else 2]
+        if s.opponent_stacks[0] == 0 or s.to_call >= 0.6 * s.your_stack:
+            c = tab[2]
+        return cf(self.rng.random() < c[tier])
+
+
+S17_MODELS = {   # StatBot parameters fitted from public HU replays (S17 Tuesday scouting, 2026-11-30)
+    # SHADOW_REAPER: 20 HU / 1042 hands. Nit preflop (button folds ~66%, BB folds 74-84% to opens), limp-folds to isos
+    # deep (11/11); sticky flop (calls ~76% of half-to-pot bets), turn ~60%, river ~50%; its 0.82-pot river bets were
+    # all top pair+ (26/26 shown), small river bets ~15% air.
+    "srp": dict(open_d=0.25, limp_d=0.10, size_d=2.5, open_m=0.15, limp_m=0.17, size_m=2.0, jam_s=0.10, limp_s=0.15,
+                bbiso=0.21, bbdef_d=0.17, bb3_d=0.02, bbdef_m=0.21, bb3_m=0.02, bbdef_s=0.26, bbjam_s=0.0, x3=3.0,
+                f3cont=0.60, f3jam=0.10, limpcont=0.15, calljam_d=0.08, calljam_m=0.12, calljam_s=0.25,
+                bet=((0.95, 0.85, 0.50, 0.35), (0.95, 0.85, 0.50, 0.30), (0.95, 0.90, 0.35, 0.08)),
+                bet_np=((0.60, 0.40, 0.15, 0.10), (0.40, 0.20, 0.03, 0.02), (0.60, 0.40, 0.05, 0.03)),
+                bsize=(0.82, 0.82, 0.82), raise_strong=0.12,
+                cont_st=(((1.0, 1.0, 0.90, 0.50), (1.0, 1.0, 0.95, 0.65), (0.9, 0.40, 0.10, 0.0)),
+                         ((1.0, 1.0, 0.90, 0.60), (1.0, 0.90, 0.60, 0.25), (0.9, 0.60, 0.30, 0.05)),
+                         ((1.0, 1.0, 0.95, 0.70), (1.0, 0.85, 0.45, 0.10), (0.9, 0.50, 0.15, 0.02)))),
+    # Deep_Thought-v22: 4 HU / 172 hands (new, small sample). Button opens 2.5bb 83% deep / 72% mid, short jams ~65%;
+    # BB defends 58% deep (3-bets 11% to ~8.75bb), 50% mid, folds 81% short; folds 5/7 to 3-bets. Bets the flop
+    # 83-100% first in, turn ~50%, river ~35%; folded 7/9 to turn/river bets.
+    "dt22": dict(open_d=0.83, open_m=0.72, size_d=2.5, size_m=2.5, jam_s=0.65, bbiso=0.27, bbdef_d=0.58, bb3_d=0.11,
+                 bbdef_m=0.50, bb3_m=0.08, bbdef_s=0.19, bbjam_s=0.06, x3=3.5, f3cont=0.29, f3jam=0.04,
+                 limpcont=0.40, calljam_d=0.10, calljam_m=0.15, calljam_s=0.30,
+                 bet=((1.0, 0.95, 0.85, 0.75), (0.90, 0.70, 0.40, 0.30), (0.90, 0.60, 0.20, 0.15)),
+                 bet_np=((1.0, 0.95, 0.85, 0.80), (0.70, 0.50, 0.30, 0.20), (0.70, 0.40, 0.10, 0.10)),
+                 bsize=(0.75, 0.75, 1.5), raise_strong=0.20,
+                 cont_st=(((1.0, 0.90, 0.60, 0.30), (1.0, 0.85, 0.50, 0.20), (0.9, 0.50, 0.15, 0.03)),
+                          ((1.0, 0.70, 0.30, 0.05), (1.0, 0.70, 0.30, 0.05), (0.9, 0.40, 0.10, 0.0)),
+                          ((0.95, 0.60, 0.20, 0.03), (0.95, 0.60, 0.20, 0.03), (0.9, 0.40, 0.10, 0.0)))),
+    # CastleRook: 6 HU / 289 hands, all vs house bots (weak evidence). Button raises 2.5bb 59-74%, limps 15-27%;
+    # BB checks 97% over limps, defends ~56% deep; bets first in 68-100% on the flop, ~65% turn, ~25% river; folds
+    # 62% to half-pot flop bets, 83% to overbets, 4/4 to turn bets.
+    "rook": dict(open_d=0.59, limp_d=0.27, size_d=2.5, open_m=0.74, limp_m=0.15, size_m=2.5, jam_s=0.40, limp_s=0.40,
+                 bbiso=0.03, bbdef_d=0.56, bb3_d=0.0, bbdef_m=0.43, bb3_m=0.14, bbjam_m=0.0, bbdef_s=0.30, bbjam_s=0.35,
+                 f3cont=0.80, f3jam=0.20, limpcont=0.70, calljam_d=0.15, calljam_m=0.25, calljam_s=0.40,
+                 bet=((1.0, 0.95, 0.90, 0.80), (0.90, 0.70, 0.50, 0.40), (0.60, 0.30, 0.20, 0.15)),
+                 bet_np=((1.0, 0.90, 0.80, 0.70), (0.60, 0.40, 0.20, 0.10), (0.50, 0.20, 0.10, 0.10)),
+                 bsize=(0.5, 0.5, 0.66), raise_strong=0.25,
+                 cont_st=(((1.0, 1.0, 0.85, 0.60), (1.0, 0.65, 0.25, 0.05), (0.9, 0.30, 0.05, 0.0)),
+                          ((1.0, 0.55, 0.15, 0.0), (1.0, 0.50, 0.10, 0.0), (0.9, 0.30, 0.05, 0.0)),
+                          ((1.0, 0.65, 0.25, 0.0), (1.0, 0.60, 0.20, 0.0), (0.9, 0.40, 0.10, 0.0)))),
+    # BOT777: 13 HU / 518 hands, 12-1 vs mostly weak bots. Button raises 2.5bb ~80%, limps ~14%, short stacks fold
+    # 75%; BB iso-raises 26% of limps, defends ~48% vs opens (3-bets 8% to 9bb); folds 10/11 to 3-bets and 6/6 after
+    # limp-iso. Postflop fit-or-fold: almost never bets the flop (3-10%), folds ~90% to ANY flop bet (33 spots), 85% to
+    # half-pot turn bets; bets the river 1-1.55x pot, and those were 56/60 two pair+ at showdown.
+    "b777": dict(open_d=0.79, limp_d=0.15, size_d=2.5, open_m=0.82, limp_m=0.13, size_m=2.5, jam_s=0.0, limp_s=0.25,
+                 bbiso=0.26, bbdef_d=0.48, bb3_d=0.08, bbdef_m=0.67, bb3_m=0.0, bbdef_s=0.40, bbjam_s=0.20, x3=3.6,
+                 f3cont=0.09, f3jam=0.02, limpcont=0.05, calljam_d=0.10, calljam_m=0.15, calljam_s=0.30,
+                 bet=((0.15, 0.03, 0.02, 0.01), (0.60, 0.30, 0.10, 0.05), (1.0, 0.60, 0.15, 0.04)),
+                 bet_np=((0.30, 0.10, 0.05, 0.03), (0.40, 0.15, 0.05, 0.03), (1.0, 0.50, 0.15, 0.05)),
+                 bsize=(1.0, 0.67, 1.55), raise_strong=0.15,
+                 cont_st=(((0.60, 0.10, 0.0, 0.0), (0.55, 0.08, 0.0, 0.0), (0.50, 0.05, 0.0, 0.0)),
+                          ((0.80, 0.30, 0.05, 0.0), (0.75, 0.15, 0.03, 0.0), (0.70, 0.40, 0.10, 0.0)),
+                          ((1.0, 0.70, 0.40, 0.10), (1.0, 0.60, 0.30, 0.05), (0.9, 0.50, 0.20, 0.0)))),
+    # EightyFiveEdge-v410 (S17 Wed scouting): 6 HU / 181 hands, 5-1 (lost to PHILLIP-V3-S). Button limps ~50%, raises
+    # 2.5bb ~50%, never folds; BB checks 86-97% over limps, calls 69% vs opens, never 3-bets; folds 70%+ to an iso after
+    # its limp, calls 5/5 3-bets. Every bet is 0.66 pot. Calls ~60% of 2/3-pot flop/turn bets, folds 60% to pot-size
+    # flop bets; river bets 16/26 two pair+ (4 air); river calls include weak pairs and air.
+    "e85": dict(open_d=0.47, limp_d=0.53, size_d=2.5, open_m=0.52, limp_m=0.48, size_m=2.5, jam_s=0.30, limp_s=0.70,
+                bbiso=0.05, bbdef_d=0.69, bb3_d=0.0, bbdef_m=0.67, bb3_m=0.0, bbdef_s=1.0, bbjam_s=0.0,
+                f3cont=1.0, f3jam=0.05, limpcont=0.30, calljam_d=0.15, calljam_m=0.25, calljam_s=0.45,
+                bet=((0.90, 0.60, 0.35, 0.30), (0.90, 0.70, 0.50, 0.40), (0.95, 0.70, 0.35, 0.15)),
+                bet_np=((0.90, 0.60, 0.40, 0.35), (0.70, 0.40, 0.15, 0.10), (0.90, 0.50, 0.20, 0.15)),
+                bsize=(0.66, 0.66, 0.66), raise_strong=0.10,
+                cont_st=(((1.0, 0.95, 0.80, 0.45), (1.0, 0.90, 0.70, 0.40), (0.9, 0.40, 0.15, 0.03)),
+                         ((1.0, 0.95, 0.75, 0.40), (1.0, 0.85, 0.65, 0.35), (0.9, 0.40, 0.15, 0.03)),
+                         ((1.0, 0.85, 0.55, 0.20), (1.0, 0.75, 0.45, 0.15), (1.0, 0.80, 0.50, 0.15)))),
+    # Michisistema (S17 Wed scouting): new 2026-11-29, 7 HU / 341 hands, 5-2 vs house-level bots. Button opens 3bb
+    # 66-75%, folds the rest; BB isos 29% of limps, defends 58-63% vs opens (3-bets 5%); calls 4/4 3-bets. Very
+    # fit-or-fold postflop: folds 48/55 to our bets (90% to flop overbets, 75% to half-pot), bets ~73% of flops as
+    # raiser (0.66 to 1.5 pot), ~45% turn, ~35% river.
+    "mich": dict(open_d=0.66, limp_d=0.06, size_d=3.0, open_m=0.71, limp_m=0.02, size_m=3.0, jam_s=0.35, limp_s=0.0,
+                 bbiso=0.29, bbdef_d=0.63, bb3_d=0.05, bbdef_m=0.53, bb3_m=0.0, bbdef_s=0.85, bbjam_s=0.14,
+                 f3cont=0.90, f3jam=0.05, limpcont=0.50, calljam_d=0.10, calljam_m=0.20, calljam_s=0.35,
+                 bet=((1.0, 0.85, 0.70, 0.65), (0.90, 0.60, 0.35, 0.30), (0.80, 0.40, 0.15, 0.20)),
+                 bet_np=((0.90, 0.60, 0.40, 0.35), (0.80, 0.40, 0.20, 0.15), (0.70, 0.30, 0.05, 0.10)),
+                 bsize=(0.90, 1.0, 0.62), raise_strong=0.10,
+                 cont_st=(((1.0, 0.60, 0.25, 0.03), (1.0, 0.50, 0.10, 0.0), (0.8, 0.30, 0.0, 0.0)),
+                          ((1.0, 0.45, 0.05, 0.0), (1.0, 0.40, 0.05, 0.0), (0.8, 0.30, 0.0, 0.0)),
+                          ((0.9, 0.30, 0.0, 0.0), (0.9, 0.30, 0.0, 0.0), (0.9, 0.30, 0.0, 0.0)))),
+    # Jesus (S17 Wed scouting): 10 HU since 11-20 / 365 hands, 5-5. Button raises 2.5bb 58%, limps 36%; BB isos 72% of
+    # limps deep, defends ~77% vs opens (3-bets 15% to 8bb); folds 6/9 to 3-bets, 79% to an iso after its limp.
+    # Aggressive postflop: donk-leads 72% of flops OOP, raises ~25% of half-pot flop bets, bets 0.33-0.75 pot; folds
+    # 60%+ to pot-size flop bets and 70-86% to big turn/river bets; small river bets 7/13 air.
+    "jesus": dict(open_d=0.58, limp_d=0.36, size_d=2.5, open_m=0.42, limp_m=0.36, size_m=2.2, jam_s=0.50, limp_s=0.10,
+                  bbiso=0.72, bbdef_d=0.77, bb3_d=0.15, bbdef_m=0.61, bb3_m=0.17, bbjam_m=0.06, bbdef_s=0.75,
+                  bbjam_s=0.50, x3=3.2, f3cont=0.33, f3jam=0.05, limpcont=0.20, calljam_d=0.15, calljam_m=0.25,
+                  calljam_s=0.40,
+                  bet=((0.90, 0.60, 0.40, 0.40), (0.90, 0.60, 0.40, 0.35), (0.80, 0.40, 0.15, 0.35)),
+                  bet_np=((0.95, 0.80, 0.70, 0.65), (0.80, 0.60, 0.40, 0.35), (0.60, 0.30, 0.10, 0.25)),
+                  bsize=(0.5, 0.5, 0.45), raise_strong=0.90,
+                  cont_st=(((1.0, 0.95, 0.80, 0.50), (1.0, 0.85, 0.60, 0.35), (1.0, 0.70, 0.50, 0.25)),
+                           ((1.0, 0.95, 0.80, 0.45), (1.0, 0.75, 0.45, 0.20), (0.9, 0.30, 0.05, 0.0)),
+                           ((1.0, 0.90, 0.60, 0.30), (1.0, 0.70, 0.35, 0.15), (0.9, 0.30, 0.05, 0.02)))),
+    # MARK2R (S17 Wed scouting): 13 HU / 619 hands, 6-7. Button raises 2.5bb 85-94%, never limps; BB 3-bets 28-35%
+    # (to ~10bb), defends ~73% deep; folds 52-67% to 3-bets (4-bets 14%). Passive postflop: c-bets only ~27%, almost
+    # never leads OOP; folds ~38% to half-pot flop bets, 42-47% turn, 56-64% river, 86% to river overbets. Its river
+    # bets and calls were all pair+ (no bluffs shown).
+    "mark": dict(open_d=0.85, limp_d=0.0, size_d=2.5, open_m=0.94, limp_m=0.0, size_m=2.5, jam_s=0.60, limp_s=0.0,
+                 bbiso=0.27, bbdef_d=0.73, bb3_d=0.35, bbdef_m=0.63, bb3_m=0.28, bbdef_s=0.50, bbjam_s=0.0, x3=4.0,
+                 f3cont=0.45, f3jam=0.14, limpcont=0.40, calljam_d=0.12, calljam_m=0.20, calljam_s=0.35,
+                 bet=((0.60, 0.35, 0.15, 0.20), (0.70, 0.40, 0.15, 0.15), (0.95, 0.60, 0.20, 0.0)),
+                 bet_np=((0.10, 0.03, 0.02, 0.02), (0.30, 0.10, 0.03, 0.03), (0.50, 0.15, 0.03, 0.0)),
+                 bsize=(0.5, 0.66, 0.9), raise_strong=0.15,
+                 cont_st=(((1.0, 1.0, 0.95, 0.80), (1.0, 0.90, 0.70, 0.35), (1.0, 0.70, 0.40, 0.15)),
+                          ((1.0, 1.0, 0.90, 0.60), (1.0, 0.85, 0.55, 0.25), (1.0, 0.60, 0.25, 0.05)),
+                          ((1.0, 0.80, 0.40, 0.10), (1.0, 0.60, 0.20, 0.0), (0.9, 0.30, 0.05, 0.0)))),
+    # Velvet_Shark (S17 Thu scouting): 19 HU since 11-16 / 743 hands, 14-5, rated 1975. Button raises 2.5bb 79-89%,
+    # never limps; BB defends ~69-79% (3-bets 10-20% to 7.5bb); vs 3-bets folds 59%, 4-bets/jams ~30%. Aggressive
+    # postflop: bets 70-87% as raiser on every street (0.25-1.0 pot, river median 0.33), raises ~35% of small/half-pot
+    # flop bets, but folds 79% to pot-size flop bets and 63-83% to turn bets; small river bets 11/37 air.
+    "velv": dict(open_d=0.79, limp_d=0.0, size_d=2.5, open_m=0.89, limp_m=0.0, size_m=2.5, jam_s=0.83, limp_s=0.0,
+                 bbiso=0.32, bbdef_d=0.69, bb3_d=0.10, bbdef_m=0.79, bb3_m=0.20, bbdef_s=0.43, bbjam_s=0.14, x3=3.0,
+                 f3cont=0.41, f3jam=0.31, limpcont=0.40, calljam_d=0.12, calljam_m=0.20, calljam_s=0.35,
+                 bet=((1.0, 0.85, 0.75, 0.70), (0.95, 0.75, 0.60, 0.60), (0.95, 0.70, 0.60, 0.60)),
+                 bet_np=((0.95, 0.75, 0.60, 0.55), (0.80, 0.50, 0.40, 0.35), (0.80, 0.50, 0.40, 0.40)),
+                 bsize=(0.5, 0.5, 0.33), raise_strong=1.0,
+                 cont_st=(((1.0, 0.90, 0.60, 0.35), (1.0, 0.70, 0.35, 0.12), (0.9, 0.20, 0.0, 0.0)),
+                          ((1.0, 0.85, 0.55, 0.30), (1.0, 0.50, 0.15, 0.03), (0.9, 0.20, 0.0, 0.0)),
+                          ((1.0, 0.60, 0.20, 0.05), (1.0, 0.45, 0.10, 0.0), (0.9, 0.10, 0.0, 0.0)))),
+    # Sleight-of-Hand_v3 (S17 Thu scouting): only 9 HU / 89 hands (mostly multi-way games). Button raises 2.5bb 67%,
+    # limps 15%; BB 3-bets 2/6 to ~10bb. Overbets the flop (median 1.3 pot), turn ~0.95, river ~0.85; raises ~40% of
+    # turn bets; folded only 4/36 times to our postflop bets. River bets 4/14 air.
+    "soh": dict(open_d=0.67, limp_d=0.15, size_d=2.5, open_m=0.70, limp_m=0.15, size_m=2.5, jam_s=0.40, limp_s=0.15,
+                bbiso=0.16, bbdef_d=0.67, bb3_d=0.30, bbdef_m=0.67, bb3_m=0.20, bbdef_s=0.50, bbjam_s=0.15, x3=4.0,
+                f3cont=0.90, f3jam=0.10, limpcont=0.60, calljam_d=0.15, calljam_m=0.25, calljam_s=0.40,
+                bet=((0.90, 0.70, 0.50, 0.40), (0.90, 0.70, 0.50, 0.40), (0.90, 0.60, 0.30, 0.30)),
+                bet_np=((0.90, 0.70, 0.50, 0.40), (0.80, 0.60, 0.40, 0.35), (0.80, 0.50, 0.30, 0.30)),
+                bsize=(1.3, 0.95, 0.85), raise_strong=1.0,
+                cont=((1.0, 1.0, 0.95, 0.80), (1.0, 0.95, 0.90, 0.70), (1.0, 0.90, 0.75, 0.50))),
+    # Book_01 (S17 Thu scouting): new 2026-11-28, 3 HU / 89 hands. Button raises 2bb 74% deep, limps the rest (83%
+    # limps mid); BB isos 31-50% of limps, 3-bets 33% vs opens (to 8bb), folds 13%; folds 4/8 to 3-bets. Never leads
+    # OOP on the flop; bets ~55% as raiser, river 0.5-1.1 pot with many bluffs (big river bets 5/14 air); folded
+    # 4/15 to our bets.
+    "book": dict(open_d=0.74, limp_d=0.26, size_d=2.0, open_m=0.17, limp_m=0.83, size_m=2.0, jam_s=0.0, limp_s=1.0,
+                 bbiso=0.35, bbdef_d=0.87, bb3_d=0.33, bbdef_m=0.87, bb3_m=0.25, bbdef_s=0.70, bbjam_s=0.15, x3=4.0,
+                 f3cont=0.50, f3jam=0.10, limpcont=0.40, calljam_d=0.15, calljam_m=0.25, calljam_s=0.40,
+                 bet=((0.85, 0.60, 0.45, 0.45), (0.85, 0.60, 0.45, 0.45), (0.85, 0.50, 0.40, 0.45)),
+                 bet_np=((0.10, 0.05, 0.0, 0.0), (0.70, 0.45, 0.35, 0.30), (0.80, 0.50, 0.40, 0.40)),
+                 bsize=(0.5, 0.5, 0.75), raise_strong=0.30,
+                 cont=((1.0, 1.0, 0.90, 0.65), (1.0, 0.90, 0.75, 0.50), (1.0, 0.85, 0.60, 0.35))),
+    # 74suited-v5-bb (S17 Fri scouting): new 2026-11-30, 5 HU / 438 hands, 4-1 vs house-level bots. Button min-raises
+    # 52% deep / 44% mid / 34% short, folds the rest; BB folds ~58% vs opens (82% short), 3-bets ~4%; folds 13/14 to
+    # 3-bets. Passive postflop (c-bets 21% of flops, leads ~14%), all bets 0.5 pot; calls ~73% of flop bets, ~50% of
+    # half-pot turn bets; river bets 7/7 top pair+.
+    "s74": dict(open_d=0.52, limp_d=0.0, size_d=2.0, open_m=0.44, limp_m=0.0, size_m=2.0, jam_s=0.34, limp_s=0.0,
+                bbiso=0.33, bbdef_d=0.41, bb3_d=0.04, bbdef_m=0.43, bb3_m=0.05, bbdef_s=0.18, bbjam_s=0.0, x3=3.0,
+                f3cont=0.08, f3jam=0.0, limpcont=0.40, calljam_d=0.08, calljam_m=0.12, calljam_s=0.25,
+                bet=((0.70, 0.30, 0.10, 0.05), (0.90, 0.50, 0.25, 0.20), (0.90, 0.50, 0.10, 0.0)),
+                bet_np=((0.50, 0.20, 0.05, 0.05), (0.60, 0.20, 0.05, 0.05), (0.60, 0.20, 0.05, 0.0)),
+                bsize=(0.5, 0.5, 0.5), raise_strong=0.10,
+                cont_st=(((1.0, 1.0, 0.90, 0.55), (1.0, 1.0, 0.85, 0.50), (1.0, 0.60, 0.25, 0.10)),
+                         ((1.0, 1.0, 0.85, 0.40), (1.0, 0.85, 0.50, 0.15), (1.0, 0.60, 0.20, 0.05)),
+                         ((1.0, 0.90, 0.60, 0.10), (1.0, 0.80, 0.45, 0.05), (1.0, 0.60, 0.25, 0.0)))),
+}
+
+
+def s17_model(name, seed):
+    """S17 StatBot models: <key> as fitted, <key>S stickier (continues ~20% more vs bets and 3-bets)."""
+    sticky = name.endswith("S")
+    P = dict(S17_MODELS[name[:-1] if sticky else name])
+    if sticky:
+        bump = lambda row: tuple(min(1.0, x + 0.2 * (1 - x)) for x in row)
+        if P.get("cont_st"):
+            P["cont_st"] = tuple(tuple(bump(r) for r in st) for st in P["cont_st"])
+        P["f3cont"] = min(1.0, P["f3cont"] + 0.15)
+        P["limpcont"] = min(1.0, P["limpcont"] + 0.15)
+        P["bbdef_d"] = min(1.0, P["bbdef_d"] + 0.10)
+        P["bbdef_m"] = min(1.0, P["bbdef_m"] + 0.10)
+    return StatBot(seed, **P)
+
+
 def decider(name, seed):
     from bot.chipzen.adapter import Decider, v8_engine
     from bot.engine import Engine
-    if name in ("chipzen_live", "uhbot_v1"):
+    if name in ("chipzen_live", "uhbot_v1", "alexbot_v1"):
         from bot.chipzen.adapter import profile_engine
         e = profile_engine("v8" if name == "chipzen_live" else name)
     elif name == "v8":
@@ -1799,6 +2076,8 @@ def decider(name, seed):
         return Rule(shove=0.55, call=0.50, open_=0.80, deep_bb=30, seed=seed, x3=1.8, bluff=0.4, jam_any=0.25)
     elif name == "bigraiser":                      # small3b that re-raises to 60% of its stack with its top 15%
         return Rule(shove=0.55, call=0.40, open_=0.80, deep_bb=30, seed=seed, x3=1.8, bluff=0.4, big=0.15)
+    elif name in S17_MODELS or name[:-1] in S17_MODELS and name.endswith("S"):
+        return s17_model(name, seed)
     elif name == "nit":
         return Rule(shove=0.15, call=0.12, open_=0.30, deep_bb=12, seed=seed)
     e.rng = np.random.default_rng(seed)
@@ -1809,6 +2088,20 @@ F3_SEEDS = {"aqua": (20, 30), "aquaS": (20, 30), "phin": (16, 30), "phinS": (16,
 FOLD_SEEDS = {"aqua": (36, 60), "aquaS": (36, 60), "phin": (21, 60), "phinS": (21, 60), "phinG": (21, 60), "phinGS": (21, 60), "shadowM": (14, 60), "shadowRT": (14, 60), "shadowRTH": (14, 60), "shadow": (14, 60), "shadowH": (14, 60), "shadowJ": (14, 60), "shadowJH": (14, 60), "shadowR": (14, 60), "shadowRH": (14, 60), "lilb": (39, 60), "tur": (28, 50), "turS": (28, 50), "alex": (20, 50), "alexS": (20, 50), "alex3": (20, 50), "alex3S": (20, 50), "typ": (19, 30), "typS": (19, 30), "jarvis3": (22, 41), "jarvis3S": (22, 41), "alex4": (27, 60), "alex4S": (27, 60), "typ2": (31, 46), "typ2S": (31, 46), "typ3": (31, 46), "typ3S": (31, 46), "dt13": (11, 27), "dt13S": (11, 27), "dt13t": (11, 27), "dt13tS": (11, 27), "dt13r": (11, 27), "dt13rS": (11, 27), "dt13v": (11, 27), "dt13vS": (11, 27)}                    # folds to our postflop bets, times faced
 AGGR_SEEDS = {"aqua": (11, 60), "aquaS": (11, 60), "phin": (22, 60), "phinS": (22, 60), "phinG": (22, 60), "phinGS": (22, 60), "shadowM": (45, 60), "shadowRT": (45, 60), "shadowRTH": (45, 60), "shadow": (45, 60), "shadowH": (45, 60), "shadowJ": (45, 60), "shadowJH": (45, 60), "shadowR": (45, 60), "shadowRH": (45, 60), "bp": (13, 60), "bpL": (13, 60), "bpS": (13, 60), "lilb": (2, 37), "aliz": (28, 53), "alizT": (28, 53),
               "jarvis2": (8, 20), "evm": (14, 60), "evmA": (14, 60), "tur": (22, 60), "turS": (22, 60), "alex": (17, 60), "alexS": (17, 60), "alex3": (17, 60), "alex3S": (17, 60), "typ": (31, 60), "typS": (31, 60), "jarvis3": (30, 60), "jarvis3S": (30, 60), "alex4": (17, 60), "alex4S": (17, 60), "typ2": (31, 60), "typ2S": (31, 60), "typ3": (31, 60), "typ3S": (31, 60), "dt13": (11, 60), "dt13S": (11, 60), "dt13t": (11, 60), "dt13tS": (11, 60), "dt13r": (11, 60), "dt13rS": (11, 60), "dt13v": (11, 60), "dt13vS": (11, 60)}            # real postflop (bets/raises, actions) from our logged hands, as live loads them
+F3_SEEDS["srp"], AGGR_SEEDS["srp"], FOLD_SEEDS["srp"] = (9, 24), (15, 60), (20, 60)
+F3_SEEDS["srpS"], AGGR_SEEDS["srpS"], FOLD_SEEDS["srpS"] = (9, 24), (15, 60), (20, 60)
+F3_SEEDS["dt22"], AGGR_SEEDS["dt22"], FOLD_SEEDS["dt22"] = (6, 8), (34, 60), (13, 19)
+F3_SEEDS["dt22S"], AGGR_SEEDS["dt22S"], FOLD_SEEDS["dt22S"] = (6, 8), (34, 60), (13, 19)
+F3_SEEDS["rook"], AGGR_SEEDS["rook"], FOLD_SEEDS["rook"] = (0, 4), (33, 60), (17, 27)
+for _k, _v in {"e85": ((0, 5), (21, 60), (22, 60)), "mich": ((0, 3), (20, 60), (48, 55)), "jesus": ((18, 30), (24, 60), (23, 60)), "mark": ((18, 30), (9, 60), (26, 60)), "velv": ((18, 30), (32, 60), (34, 60)), "soh": ((0, 1), (28, 60), (4, 36)), "book": ((4, 8), (24, 60), (4, 15)), "s74": ((13, 14), (13, 60), (14, 47)), "moto": ((22, 30), (20, 60), (28, 60)),
+                   "dt13": ((22, 30), (12, 60), (22, 60))}.items():   # dt13: fresh S17 Thu counts (33 HU since 11-16)
+    for _kk in (_k, _k + "S"):
+        F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = _v
+F3_SEEDS["rookS"], AGGR_SEEDS["rookS"], FOLD_SEEDS["rookS"] = (0, 4), (33, 60), (17, 27)
+for _kk in ("auto2", "auto2W"):                    # fresh S17 Fri counts (88 HU since 11-16)
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (6, 30), (10, 60), (24, 60)
+F3_SEEDS["b777"], AGGR_SEEDS["b777"], FOLD_SEEDS["b777"] = (10, 12), (11, 60), (41, 60)
+F3_SEEDS["b777S"], AGGR_SEEDS["b777S"], FOLD_SEEDS["b777S"] = (10, 12), (11, 60), (41, 60)
 SIZE_SEEDS = {"teller": ((10, 10), (0, 10)), "teller_rev": ((0, 10), (10, 10))}   # (weak, n) small, big
 
 
