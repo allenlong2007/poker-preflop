@@ -1,0 +1,4 @@
+multiway/
+profiles.json
+*.tar.gz
+__pycache__/

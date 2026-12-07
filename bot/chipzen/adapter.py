@@ -288,6 +288,16 @@ def to_action(d, state, bb):
     return "fold", 0
 
 
+def live_seats(state):
+    """(seats still in the match, {opponent seat: chips behind}). opponent_stacks lists every other chair in seat
+    order; a busted seat stays in it with 0 and never appears in this hand's history (Chipzen SDK starter)."""
+    others = [s for s in range(len(state.opponent_stacks) + 1) if s != state.your_seat]
+    acted = {a.get("seat") for a in state.action_history}
+    stacks = dict(zip(others, (int(x) for x in state.opponent_stacks)))
+    live = {state.your_seat, state.dealer_seat} | {s for s, x in stacks.items() if x > 0 or s in acted}
+    return tuple(sorted(live)), {s: x for s, x in stacks.items() if s in live}
+
+
 def safe_default(state):
     return ("check", 0) if "check" in state.valid_actions else ("fold", 0)
 
@@ -487,6 +497,7 @@ class Decider:
                                     self.sizes, self.folds) if log_dir else {}
         except Exception:                                        # a bad file never stops the bot from starting
             self.reads, self.aggr, self.jams, self.f3, self.sizes, self.folds = {}, {}, {}, {}, {}, {}
+        self.multiway = None                                     # built on the first multiway turn only
         self.log_path = Path(log_dir) / "decisions.jsonl" if log_dir else None
         if self.log_path:
             self.log_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -501,6 +512,8 @@ class Decider:
         t0 = time.perf_counter()
         row = {"t": time.time(), "hand": state.hand_number, "phase": state.phase,
                "hole": "".join(map(str, state.hole_cards)), "board": "".join(map(str, state.board))}
+        if len(state.opponent_stacks) != 1:                      # 3+ seats: the separate multiway strategy
+            return self._multiway(state, row, t0)
         try:
             bb = big_blind(state.action_history, self.last_bb)
             if not bb:
@@ -542,6 +555,39 @@ class Decider:
             _append_private(self.log_path, row)
         return out
 
+
+    def _multiway(self, state, row, t0):
+        """Tables with more than one opponent. Never touches the heads-up engine or its reads."""
+        try:
+            from bot.multiway.strategy import MultiwayStrategy, TableView
+            if self.multiway is None:
+                self.multiway = MultiwayStrategy()
+            bb = big_blind(state.action_history, self.last_bb)
+            if not bb:
+                raise ValueError("no big blind found")
+            self.last_bb = bb
+            seats, stacks = live_seats(state)
+            view = TableView(hole="".join(map(str, state.hole_cards)), board="".join(map(str, state.board)),
+                             phase=state.phase, pot=state.pot, to_call=state.to_call, my_stack=state.your_stack,
+                             seat=state.your_seat, dealer=state.dealer_seat, min_raise=state.min_raise,
+                             max_raise=state.max_raise, valid=tuple(state.valid_actions),
+                             history=list(state.action_history), seats=seats, stacks=stacks, bb=bb)
+            kind, amount = self.multiway.decide(view)
+            valid = set(state.valid_actions)
+            if kind == "raise" and "raise" not in valid:
+                kind, amount = ("call", 0) if "call" in valid else ("check", 0)
+            if kind not in valid and kind != "raise":
+                kind, amount = safe_default(state)
+            out = (kind, int(amount))
+            row.update(bb=bb, source="multiway", n_opp=len(state.opponent_stacks), mw=self.multiway.last)
+        except Exception as e:                                   # never miss the clock over a bug
+            log.exception("multiway decision failed, playing the safe default")
+            out = safe_default(state)
+            row["error"] = repr(e)
+        row.update(action=list(out), ms=round((time.perf_counter() - t0) * 1000, 1))
+        if self.log_path:
+            _append_private(self.log_path, row)
+        return out
 
     def set_opponent(self, key):
         """The opponent's stable key (pid:<participant_id>). None: a fresh key that nothing else shares."""
