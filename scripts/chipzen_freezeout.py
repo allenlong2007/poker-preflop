@@ -1421,7 +1421,7 @@ class MotoBot(Rule):
             if self.opened == s.hand_number:                  # opened, now 3-bet: folds ~72%
                 if p <= 0.04 and "raise" in valid:
                     return "raise", s.max_raise
-                return cf(p <= (0.30 if self.sticky else 0.24))
+                return cf(p <= (getattr(self, "f3c", None) or (0.30 if self.sticky else 0.24)))
             if self.limped == s.hand_number:                  # limped, now raised
                 return cf(eff <= 15 or p <= 0.05)
             if eff <= 15 and p <= 0.03 and "raise" in valid:
@@ -1678,6 +1678,31 @@ S17_MODELS = {   # StatBot parameters fitted from public HU replays (S17 Tuesday
                  cont_st=(((1.0, 0.90, 0.60, 0.30), (1.0, 0.85, 0.50, 0.20), (0.9, 0.50, 0.15, 0.03)),
                           ((1.0, 0.70, 0.30, 0.05), (1.0, 0.70, 0.30, 0.05), (0.9, 0.40, 0.10, 0.0)),
                           ((0.95, 0.60, 0.20, 0.03), (0.95, 0.60, 0.20, 0.03), (0.9, 0.40, 0.10, 0.0)))),
+    # Deep_Thought-v22 refit after its S17 R1 loss to Alex_Bot (82 hands, 2026-12-01): calls 3-bets 10/13, BB calls
+    # ~64-75% vs opens (3-bets 0-7%); donk-leads 93% of flops OOP, calls ~80% of flop bets but folded 14/14 to turn and
+    # river bets; river bets 0.9-1.5 pot.
+    "dt22b": dict(open_d=0.74, open_m=0.75, size_d=2.5, size_m=2.5, jam_s=0.50, bbiso=0.0, bbdef_d=0.71, bb3_d=0.06,
+                  bbdef_m=0.75, bb3_m=0.02, bbdef_s=0.33, bbjam_s=0.33, x3=3.2, f3cont=0.75, f3jam=0.04,
+                  limpcont=0.40, calljam_d=0.10, calljam_m=0.15, calljam_s=0.30,
+                  bet=((1.0, 0.95, 0.85, 0.75), (0.90, 0.70, 0.45, 0.40), (0.90, 0.60, 0.25, 0.20)),
+                  bet_np=((1.0, 0.95, 0.90, 0.90), (0.60, 0.40, 0.20, 0.15), (0.60, 0.40, 0.10, 0.10)),
+                  bsize=(0.75, 0.40, 1.5), raise_strong=0.15,
+                  cont_st=(((1.0, 0.95, 0.85, 0.55), (1.0, 0.95, 0.80, 0.45), (0.9, 0.60, 0.25, 0.05)),
+                           ((1.0, 0.55, 0.15, 0.0), (1.0, 0.50, 0.10, 0.0), (0.9, 0.35, 0.05, 0.0)),
+                           ((0.95, 0.50, 0.10, 0.0), (0.95, 0.45, 0.10, 0.0), (0.9, 0.35, 0.05, 0.0)))),
+    # SF1: first ever match, S17 R1 win vs BOTV8 (63 hands, 2026-12-01; weak evidence). Button raises 2.5bb 69% / limps
+    # 31% deep, limps 56% mid (2bb opens); limp-folds 4/5 to iso-raises; BB checks limps, calls ~50% vs opens, 3-bets
+    # ~8% to 8.75bb; called 3/3 3-bets deep. Postflop folds 14/15 to half-pot+ flop bets; stabs limped flops IP,
+    # checks ~86% OOP; small turn bets (0.33), river 0.33-1.25 pot (2/2 strong shown).
+    "sf1": dict(open_d=0.69, limp_d=0.31, size_d=2.5, open_m=0.44, limp_m=0.56, size_m=2.0, jam_s=0.35, limp_s=0.30,
+                bbiso=0.03, bbdef_d=0.62, bb3_d=0.08, bbdef_m=0.54, bb3_m=0.07, bbdef_s=0.30, bbjam_s=0.15, x3=3.5,
+                f3cont=0.80, f3jam=0.10, limpcont=0.20, calljam_d=0.10, calljam_m=0.15, calljam_s=0.30,
+                bet=((0.85, 0.65, 0.45, 0.40), (0.85, 0.60, 0.35, 0.30), (0.85, 0.55, 0.15, 0.15)),
+                bet_np=((0.70, 0.40, 0.15, 0.10), (0.60, 0.40, 0.20, 0.20), (0.50, 0.20, 0.05, 0.0)),
+                bsize=(0.5, 0.33, 1.0), raise_strong=0.20,
+                cont_st=(((1.0, 0.80, 0.40, 0.10), (1.0, 0.50, 0.10, 0.03), (0.9, 0.35, 0.05, 0.0)),
+                         ((1.0, 0.85, 0.50, 0.10), (1.0, 0.75, 0.35, 0.05), (0.9, 0.45, 0.15, 0.0)),
+                         ((1.0, 0.80, 0.40, 0.05), (1.0, 0.70, 0.30, 0.03), (0.9, 0.45, 0.10, 0.0)))),
     # CastleRook: 6 HU / 289 hands, all vs house bots (weak evidence). Button raises 2.5bb 59-74%, limps 15-27%;
     # BB checks 97% over limps, defends ~56% deep; bets first in 68-100% on the flop, ~65% turn, ~25% river; folds
     # 62% to half-pot flop bets, 83% to overbets, 4/4 to turn bets.
@@ -2021,11 +2046,15 @@ def decider(name, seed):
         return MotoBot(seed)
     elif name == "motoS":                         # MotoBot that calls more (adapting)
         return MotoBot(seed, sticky=True)
+    elif name in ("moto3", "moto3S"):            # S17 refit: folds 88% to 3-bets (35/40 in 12 S17 HU matches)
+        m = MotoBot(seed, sticky=name.endswith("S"))
+        m.f3c = 0.12 if name == "moto3" else 0.16
+        return m
     elif name == "shadow":                        # Shadow model (ShadowBot), public replays 2026-11-25
         return ShadowBot(seed)
     elif name == "shadowH":                       # ShadowBot that bluffs about half as much
         return ShadowBot(seed, honest=True)
-    elif name == "shadowJ":                       # + S16 R5: calls postflop all-ins light
+    elif name in ("shadowJ", "shadowJn"):         # + S16 R5: calls postflop all-ins light; shadowJn = S17 R1-R6 seeds
         return ShadowBot(seed, jamcall=True)
     elif name == "shadowJH":
         return ShadowBot(seed, honest=True, jamcall=True)
@@ -2039,9 +2068,9 @@ def decider(name, seed):
         return ShadowBot(seed, jamcall=True, rejam=True, rtight=True, mini=True)
     elif name == "shadowRTH":
         return ShadowBot(seed, honest=True, jamcall=True, rejam=True, rtight=True)
-    elif name == "dt13":                          # Deep_Thought-v13 model (DT13Bot)
+    elif name in ("dt13", "dt13n"):               # Deep_Thought-v13 model (DT13Bot); dt13n = S17 R1-R5 seeds
         return DT13Bot(seed)
-    elif name == "dt13S":                         # DT13Bot that calls more (adapting)
+    elif name in ("dt13S", "dt13nS"):             # DT13Bot that calls more (adapting)
         return DT13Bot(seed, sticky=True)
     elif name == "dt13t":                         # DT13Bot + S16 R3: tighter big blind vs opens
         return DT13Bot(seed, tight=True)
@@ -2098,10 +2127,240 @@ for _k, _v in {"e85": ((0, 5), (21, 60), (22, 60)), "mich": ((0, 3), (20, 60), (
     for _kk in (_k, _k + "S"):
         F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = _v
 F3_SEEDS["rookS"], AGGR_SEEDS["rookS"], FOLD_SEEDS["rookS"] = (0, 4), (33, 60), (17, 27)
+for _kk in ("dt22b", "dt22bS"):                   # fresh S17 counts incl. R1 vs Alex_Bot (2026-12-01)
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (10, 24), (29, 60), (31, 52)
+# S17 R3 refits (2026-12-01). sf1b: SF1 R1+R2 (84 hands): button raises ~47% / limps ~45% deep, BB defends ~54%,
+# called 5/7 isos after its limp deep. jesusb: recency variant (S17 R1/R2): raises 84% deep, BB 3-bets ~26%.
+# e85b: E85 incl. S17 R1/R2 (242 hands): BB calls ~74% vs opens, limp-folds 75%+ to isos.
+S17_MODELS["sf1b"] = dict(S17_MODELS["sf1"], open_d=0.47, limp_d=0.45, bbdef_d=0.54, bbdef_m=0.53, limpcont=0.50)
+S17_MODELS["jesusb"] = dict(S17_MODELS["jesus"], open_d=0.66, limp_d=0.28, bb3_d=0.22)
+# markb: MARK2R recency variant (S17 R1/R2, 92 hands, lost both): button folds ~24% deep, BB 3-bets ~14% deep.
+S17_MODELS["markb"] = dict(S17_MODELS["mark"], open_d=0.78, bbdef_d=0.69, bb3_d=0.20)
+for _kk in ("markb", "markbS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (19, 30), (9, 60), (26, 60)
+S17_MODELS["e85b"] = dict(S17_MODELS["e85"], bbdef_d=0.72, limpcont=0.25)
+for _kk in ("sf1b", "sf1bS"):                     # SF1 R1+R2 (84 hands)
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (1, 6), (15, 60), (20, 36)
+for _kk in ("jesusb", "jesusbS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (18, 30), (24, 60), (23, 60)
+for _kk in ("e85b", "e85bS"):                     # E85 incl. S17 R1/R2 (242 hands)
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (0, 6), (19, 60), (23, 60)
+# S17 R5 refits (2026-12-02). velvb: Velvet_Shark S17 only (5 HU / 330 hands): button raises 82-87%, BB defends ~75%
+# (3-bets 10%), folds 62% vs 3-bets. sohb: Sleight-of-Hand_v3 S17 (5 HU / 165 hands): button raises ~74%, limps 8-21%,
+# BB defends ~56% (3-bets 12%), calls 4/5 3-bets deep; still rarely folds postflop (11/61).
+S17_MODELS["velvb"] = dict(S17_MODELS["velv"], open_d=0.82, open_m=0.87, bbdef_d=0.75, bb3_d=0.10, f3cont=0.38)
+S17_MODELS["sohb"] = dict(S17_MODELS["soh"], open_d=0.74, limp_d=0.08, open_m=0.75, limp_m=0.21, bbdef_d=0.56,
+                          bb3_d=0.12)
+for _kk in ("velvb", "velvbS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (12, 20), (33, 60), (38, 60)
+for _kk in ("sohb", "sohbS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (2, 7), (22, 60), (11, 60)
+for _kk in ("markc", "markcS"):                   # MARK2R S17 R1-R4 (154 hands)
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (4, 6), (7, 60), (28, 60)
+S17_MODELS["markc"] = dict(S17_MODELS["markb"])
+# S17 R6 refits (2026-12-03). bookb: Book_01 S17 R1-R5 (5 HU / 280 hands, 1-4): button raises 2.5bb ~52% deep /
+# 55% mid, limps 36-44%; BB calls ~60% / 3-bets ~24% vs opens deep (folds 16%), isos 44% of limps deep; folds 4/5 to
+# 3-bets, ~50% of limp-isos. Folds more postflop now (58% vs pot-size flop bets, 62% vs half-pot river); big river
+# bets 3/4 air. sohc: Sleight-of-Hand_v3 R1-R5 (incl. 3 hands vs Alex), same fit as sohb, fresh counts.
+S17_MODELS["bookb"] = dict(S17_MODELS["book"], open_d=0.52, limp_d=0.36, size_d=2.5, open_m=0.55, limp_m=0.44,
+                           bbiso=0.40, bbdef_d=0.84, bb3_d=0.24, bbdef_m=0.68, bb3_m=0.15, f3cont=0.20, limpcont=0.50,
+                           cont=((1.0, 0.95, 0.80, 0.55), (1.0, 0.80, 0.55, 0.30), (1.0, 0.70, 0.40, 0.20)))
+S17_MODELS["sohc"] = dict(S17_MODELS["sohb"])
+for _kk in ("bookb", "bookbS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (8, 13), (19, 60), (29, 60)
+for _kk in ("sohc", "sohcS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (2, 9), (25, 60), (9, 60)
+# seed A/B twins (2026-12-03): same behavior, other seed counts. bookbo/bookn: Book_01 old (4,8)(24,60)(4,15) vs
+# fresh S17 (8,13)(19,60)(29,60); sohco: Sleight old (0,1)(28,60)(4,36).
+S17_MODELS["bookbo"] = dict(S17_MODELS["bookb"]); S17_MODELS["bookn"] = dict(S17_MODELS["book"])
+S17_MODELS["sohco"] = dict(S17_MODELS["sohb"])
+for _kk in ("bookbo", "bookboS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (4, 8), (24, 60), (4, 15)
+for _kk in ("bookn", "booknS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (8, 13), (19, 60), (29, 60)
+for _kk in ("sohco", "sohcoS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (0, 1), (28, 60), (4, 36)
+# S17 R7 refits (2026-12-03), full public histories re-pulled (missed matches added). s74b: 74suited-v5-bb S17 R1-R6
+# (6 HU / 645 hands, 1-5): button min-raises 59% deep / 45% mid / 29% short (no jams), BB folds 65% deep / 77% mid /
+# 97% short vs opens, 3-bets ~5%; folds ~55% to half-pot+ bets on every street now; all bets 0.5 pot, river bets value.
+# bookc: Book_01 incl. R6 vs Alex (9 HU / 610 hands): bookb behaviour, folds 57% to bets in S17.
+S17_MODELS["s74b"] = dict(S17_MODELS["s74"], open_d=0.59, open_m=0.45, jam_s=0.0, bbdef_d=0.35, bb3_d=0.07,
+                          bbdef_m=0.23, bb3_m=0.02, bbdef_s=0.03,
+                          cont_st=(((1.0, 1.0, 0.85, 0.45), (1.0, 0.85, 0.55, 0.15), (1.0, 0.50, 0.20, 0.05)),
+                                   ((1.0, 1.0, 0.75, 0.30), (1.0, 0.75, 0.40, 0.10), (1.0, 0.50, 0.20, 0.05)),
+                                   ((1.0, 0.85, 0.50, 0.10), (1.0, 0.60, 0.25, 0.05), (1.0, 0.50, 0.15, 0.0))))
+S17_MODELS["bookc"] = dict(S17_MODELS["bookb"], cont=((1.0, 0.95, 0.75, 0.50), (1.0, 0.75, 0.45, 0.25), (1.0, 0.65, 0.35, 0.15)))
+# BOTV8 (playoff QF vs HUBot): 44 HU / 1700 hands since 11-13. Button opens 2.5bb 79-90%, short (<=15bb) limps 47% /
+# folds 53%, never jams; BB 3-bets 22-27% to 9bb, iso-raises ~48% of limps; folds 68-89% to 3-bets, 92% after limp-iso.
+# Bets ~pot (med 1.0). Calls ~91% vs <45% pot bets on every street; folds ~45% to pot-size turn bets and 68% to
+# 75-110% river bets. River 90%+ bets: 22 strong / 6 pair / 10 air at showdown. Called rivers with air 31 times.
+S17_MODELS["bv8"] = dict(open_d=0.85, limp_d=0.03, size_d=2.5, open_m=0.82, limp_m=0.04, size_m=2.5, jam_s=0.0,
+                         limp_s=0.47, bbiso=0.48, bbdef_d=0.50, bb3_d=0.25, bbdef_m=0.38, bb3_m=0.18, bbdef_s=0.50,
+                         bbjam_s=0.0, x3=3.6, f3cont=0.20, f3jam=0.03, limpcont=0.10, calljam_d=0.12,
+                         calljam_m=0.20, calljam_s=0.35,
+                         bet=((0.95, 0.85, 0.55, 0.45), (0.90, 0.60, 0.30, 0.25), (0.90, 0.50, 0.25, 0.30)),
+                         bet_np=((0.80, 0.60, 0.45, 0.40), (0.60, 0.40, 0.20, 0.25), (0.60, 0.35, 0.15, 0.20)),
+                         bsize=(1.0, 1.0, 1.0), raise_strong=0.08,
+                         cont_st=(((1.0, 1.0, 1.0, 0.75), (1.0, 0.95, 0.70, 0.35), (1.0, 0.90, 0.55, 0.25)),
+                                  ((1.0, 1.0, 0.95, 0.70), (1.0, 0.85, 0.45, 0.15), (1.0, 0.80, 0.35, 0.10)),
+                                  ((1.0, 1.0, 1.0, 0.75), (1.0, 0.80, 0.35, 0.15), (1.0, 0.55, 0.10, 0.02))))
+for _kk in ("bv8", "bv8S"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (23, 30), (20, 60), (17, 60)
+# poker-ai-lab-v5 (playoff QF vs Alex): 9 HU / 351 hands (8-1) + 5 v4 matches, same style. Button limps 53% / opens
+# 41% (3bb deep, 2bb mid); BB 3-bets 37-39% to 7.5bb and folds only 13-27% vs opens; iso-raises 60-80% of limps.
+# Folds 11/11 to 3-bets deep and 13/15 to 4-bets. Over its limp vs an iso: calls ~50%, folds ~39%, jams ~8%.
+# Bets 0.5 pot (river 1.0+); bets flop as PFR 67-88%, turn ~45%; continues ~50-60% vs any size, raises small bets ~20%.
+S17_MODELS["pal5"] = dict(open_d=0.41, limp_d=0.53, size_d=3.0, open_m=0.41, limp_m=0.52, size_m=2.0, jam_s=0.35,
+                          limp_s=0.25, bbiso=0.65, bbdef_d=0.80, bb3_d=0.38, bbdef_m=0.87, bb3_m=0.36, bbdef_s=0.55,
+                          bbjam_s=0.05, x3=3.0, f3cont=0.05, f3jam=0.02, limpcont=0.69, calljam_d=0.12,
+                          calljam_m=0.20, calljam_s=0.35,
+                          bet=((0.95, 0.85, 0.60, 0.60), (0.90, 0.60, 0.30, 0.30), (0.90, 0.60, 0.25, 0.30)),
+                          bet_np=((0.70, 0.45, 0.20, 0.25), (0.50, 0.30, 0.10, 0.12), (0.70, 0.45, 0.15, 0.25)),
+                          bsize=(0.5, 0.5, 1.0), raise_strong=0.30,
+                          cont_st=(((1.0, 0.95, 0.75, 0.35), (1.0, 0.90, 0.65, 0.25), (1.0, 0.85, 0.55, 0.20)),
+                                   ((1.0, 0.95, 0.70, 0.30), (1.0, 0.90, 0.60, 0.20), (1.0, 0.85, 0.50, 0.15)),
+                                   ((1.0, 0.90, 0.50, 0.15), (1.0, 0.85, 0.45, 0.10), (1.0, 0.80, 0.45, 0.10))))
+for _kk in ("pal5", "pal5S"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (17, 18), (23, 60), (24, 60)
+# CastleRook refit (possible SF vs HUBot): 13 HU / 634 hands, 13-0 (beat HUBot 12-01 in 42 hands). Button opens 2.5bb
+# 56% / limps 36% deep, 74% / 16% mid, short raises ~91% (jams); BB checks 98% of limps, calls 71-76% vs opens and
+# 3-bets ~4%, jams 14% mid / 43% short; calls iso-raises 72%. Bets most flops (68-72%) and turns (67-72%) at 0.66 /
+# 0.33 pot, river 0.66 with ~50% air shown; but folds 52% to half-pot flop bets, 72% to turn bets, 67% on the river;
+# raises small flop bets ~25%.
+S17_MODELS["rook2"] = dict(open_d=0.56, limp_d=0.36, size_d=2.5, open_m=0.74, limp_m=0.16, size_m=2.5, jam_s=0.90,
+                           limp_s=0.09, bbiso=0.02, bbdef_d=0.80, bb3_d=0.04, bbdef_m=0.85, bb3_m=0.05, bbjam_m=0.14,
+                           bbdef_s=0.57, bbjam_s=0.43, x3=3.5, f3cont=0.75, f3jam=0.10, limpcont=0.80,
+                           calljam_d=0.15, calljam_m=0.25, calljam_s=0.40,
+                           bet=((0.95, 0.85, 0.65, 0.60), (0.95, 0.80, 0.60, 0.60), (0.90, 0.50, 0.20, 0.35)),
+                           bet_np=((0.95, 0.85, 0.65, 0.60), (0.90, 0.60, 0.40, 0.40), (0.80, 0.40, 0.15, 0.30)),
+                           bsize=(0.66, 0.33, 0.66), raise_strong=0.35,
+                           cont_st=(((1.0, 1.0, 0.85, 0.50), (1.0, 0.90, 0.45, 0.15), (1.0, 0.60, 0.15, 0.05)),
+                                    ((1.0, 1.0, 0.80, 0.45), (1.0, 0.65, 0.15, 0.03), (1.0, 0.55, 0.10, 0.02)),
+                                    ((1.0, 0.80, 0.30, 0.10), (1.0, 0.60, 0.15, 0.02), (1.0, 0.50, 0.10, 0.0))))
+for _kk in ("rook2", "rook2S"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (1, 5), (31, 60), (34, 60)
+# MonteCarlo (possible SF vs HUBot): 43 HU / 1784 hands since 11-28. Button opens 2.25bb 68% / limps 25% deep, limps
+# 50% mid; folds 63-67% to iso-raises over its limp; BB defends ~69% (3-bets 14-17% to 8-10bb); continues 75% vs
+# 3-bets (4-bets 16%). Never donks OOP (95-99% check). Folds 64-69% to overbets on flop/turn; river bets were ~all
+# strong at showdown (16/18 two pair+ or top); calls small flop bets 91% (raises 26%).
+S17_MODELS["mc2"] = dict(open_d=0.68, limp_d=0.25, size_d=2.25, open_m=0.44, limp_m=0.50, size_m=2.0, jam_s=0.20,
+                         limp_s=0.42, bbiso=0.38, bbdef_d=0.70, bb3_d=0.17, bbdef_m=0.62, bb3_m=0.14, bbjam_m=0.02,
+                         bbdef_s=0.56, bbjam_s=0.08, x3=4.0, f3cont=0.51, f3jam=0.05, limpcont=0.70,
+                         calljam_d=0.12, calljam_m=0.20, calljam_s=0.35,
+                         bet=((0.95, 0.85, 0.60, 0.55), (0.90, 0.60, 0.35, 0.30), (0.90, 0.45, 0.10, 0.03)),
+                         bet_np=((0.50, 0.30, 0.15, 0.10), (0.60, 0.35, 0.15, 0.15), (0.50, 0.25, 0.05, 0.02)),
+                         bsize=(0.5, 0.5, 0.75), raise_strong=0.20,
+                         cont_st=(((1.0, 1.0, 0.95, 0.70), (1.0, 0.90, 0.60, 0.25), (1.0, 0.70, 0.20, 0.05)),
+                                  ((1.0, 1.0, 0.90, 0.50), (1.0, 0.85, 0.50, 0.15), (1.0, 0.65, 0.15, 0.02)),
+                                  ((1.0, 0.95, 0.80, 0.30), (1.0, 0.80, 0.30, 0.05), (1.0, 0.80, 0.30, 0.05))))
+# allin_9-3 (possible SF vs Alex): 8 HU / 351 hands (7-1, new version). Button opens 2.25bb 91% deep / 80% mid, short
+# jams 62%; BB 3-bets 19% to 9bb deep, calls 75% mid; calls 3-bets 55%. C-bets IP 80% at 0.5 pot, turn 0.65 ~50%;
+# folds 94% to flop overbets, 64-80% to turn bets, 71% to river bets; small river bets 3/5 air.
+S17_MODELS["al93"] = dict(open_d=0.91, limp_d=0.0, size_d=2.25, open_m=0.80, limp_m=0.0, size_m=2.25, jam_s=0.62,
+                          limp_s=0.0, bbiso=0.47, bbdef_d=0.60, bb3_d=0.19, bbdef_m=0.80, bb3_m=0.0, bbjam_m=0.05,
+                          bbdef_s=0.57, bbjam_s=0.0, x3=3.6, f3cont=0.50, f3jam=0.03, limpcont=0.50,
+                          calljam_d=0.12, calljam_m=0.20, calljam_s=0.35,
+                          bet=((0.95, 0.90, 0.75, 0.70), (0.90, 0.60, 0.35, 0.35), (0.90, 0.40, 0.15, 0.25)),
+                          bet_np=((0.60, 0.40, 0.25, 0.25), (0.50, 0.30, 0.15, 0.15), (0.40, 0.20, 0.05, 0.05)),
+                          bsize=(0.5, 0.65, 0.5), raise_strong=0.15,
+                          cont_st=(((1.0, 0.95, 0.70, 0.30), (1.0, 0.95, 0.65, 0.25), (0.6, 0.15, 0.0, 0.0)),
+                                   ((1.0, 0.75, 0.20, 0.03), (1.0, 0.60, 0.10, 0.0), (1.0, 0.50, 0.05, 0.0)),
+                                   ((1.0, 0.70, 0.15, 0.03), (1.0, 0.60, 0.10, 0.0), (1.0, 0.50, 0.05, 0.0))))
+# RiverReasonBot (possible SF vs Alex): 95 HU / 3952 hands (19 since 11-28, same style). Button opens 2.5bb ~78%, never
+# limps, short folds 67-72%; BB defends ~64% (3-bets 10-15%), short folds 82-84%; folds 60-72% to 3-bets. Passive
+# postflop: c-bets IP only 28%, turn/river ~24% IP; bets 0.55-0.75 pot; river bets ~93% two pair+/pair at showdown;
+# calls rivers light (29/76 river calls were air); folds ~45-50% to half-pot+ flop bets, 74% to river overbets.
+S17_MODELS["rrb"] = dict(open_d=0.78, limp_d=0.0, size_d=2.5, open_m=0.75, limp_m=0.0, size_m=2.5, jam_s=0.27,
+                         limp_s=0.01, bbiso=0.25, bbdef_d=0.66, bb3_d=0.15, bbdef_m=0.57, bb3_m=0.10, bbdef_s=0.16,
+                         bbjam_s=0.08, x3=3.5, f3cont=0.30, f3jam=0.04, limpcont=0.30,
+                         calljam_d=0.12, calljam_m=0.20, calljam_s=0.35,
+                         bet=((0.80, 0.45, 0.15, 0.15), (0.85, 0.45, 0.10, 0.10), (0.90, 0.50, 0.10, 0.03)),
+                         bet_np=((0.60, 0.30, 0.10, 0.10), (0.40, 0.15, 0.05, 0.03), (0.50, 0.20, 0.03, 0.02)),
+                         bsize=(0.55, 0.55, 0.75), raise_strong=0.15,
+                         cont_st=(((1.0, 1.0, 0.85, 0.40), (1.0, 0.95, 0.65, 0.25), (1.0, 0.90, 0.50, 0.15)),
+                                  ((1.0, 1.0, 0.80, 0.35), (1.0, 0.95, 0.70, 0.25), (1.0, 0.90, 0.60, 0.20)),
+                                  ((1.0, 0.95, 0.75, 0.30), (1.0, 0.90, 0.60, 0.25), (1.0, 0.60, 0.20, 0.05))))
+for _kk in ("mc2", "mc2S"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (9, 30), (14, 60), (30, 60)
+for _kk in ("al93", "al93S"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (5, 12), (21, 60), (36, 60)
+for _kk in ("rrb", "rrbS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (20, 30), (13, 60), (26, 60)
+for _kk in ("s74b", "s74bS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (10, 12), (10, 60), (32, 60)
+for _kk in ("bookc", "bookcS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (7, 10), (15, 60), (34, 60)
+F3_SEEDS["shadowJn"], AGGR_SEEDS["shadowJn"], FOLD_SEEDS["shadowJn"] = (18, 30), (43, 60), (10, 35)
+for _kk in ("dt13n", "dt13nS"):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (22, 30), (12, 60), (23, 60)
+for _kk in ("sf1", "sf1S"):                       # SF1's first match (R1 vs BOTV8, 63 hands)
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (1, 5), (16, 60), (16, 23)
 for _kk in ("auto2", "auto2W"):                    # fresh S17 Fri counts (88 HU since 11-16)
     F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (6, 30), (10, 60), (24, 60)
 F3_SEEDS["b777"], AGGR_SEEDS["b777"], FOLD_SEEDS["b777"] = (10, 12), (11, 60), (41, 60)
+# AutodidactInnovations: autofit 267 HU / 12721 hands (S18 scouting 2026-12-06).
+S17_MODELS['aut18'] = dict(open_d=0.31, limp_d=0.68, size_d=4.0, open_m=0.29, limp_m=0.7, size_m=4.0, jam_s=0.3, limp_s=0.68, bbiso=0.29, bbdef_d=0.3, bb3_d=0.07, bbdef_m=0.3, bb3_m=0.07, bbdef_s=0.22, bbjam_s=0.0, x3=2.5, f3cont=0.87, f3jam=0.1, limpcont=0.71, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((0.81, 0.61, 0.31, 0.25), (1.0, 0.8, 0.47, 0.39), (0.85, 0.65, 0.34, 0.28)), bet_np=((0.71, 0.51, 0.22, 0.18), (0.68, 0.48, 0.2, 0.16), (0.6, 0.4, 0.13, 0.11)), bsize=(0.65, 0.66, 0.53), raise_strong=0.38, cont_st=(((1.0, 1.0, 1.0, 0.77), (1.0, 1.0, 0.85, 0.35), (1.0, 0.78, 0.47, 0.19)), ((1.0, 1.0, 0.86, 0.36), (1.0, 0.83, 0.5, 0.21), (1.0, 0.47, 0.28, 0.12)), ((1.0, 1.0, 0.6, 0.25), (1.0, 0.69, 0.42, 0.17), (1.0, 0.27, 0.16, 0.07))))
+for _kk in ('aut18', 'aut18S'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (3, 30), (12, 60), (24, 60)
+
+# MARK3R: autofit 9 HU / 391 hands (S18 scouting 2026-12-06).
+S17_MODELS['mk3'] = dict(open_d=0.88, limp_d=0.0, size_d=2.5, open_m=0.94, limp_m=0.0, size_m=2.5, jam_s=0.74, limp_s=0.0, bbiso=0.3, bbdef_d=0.73, bb3_d=0.3, bbdef_m=0.54, bb3_m=0.15, bbdef_s=0.52, bbjam_s=0.14, x3=4.0, f3cont=0.25, f3jam=0.06, limpcont=0.5, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((0.85, 0.65, 0.34, 0.28), (0.85, 0.65, 0.34, 0.28), (0.84, 0.64, 0.33, 0.27)), bet_np=((0.53, 0.33, 0.07, 0.06), (0.49, 0.29, 0.03, 0.03), (0.59, 0.39, 0.12, 0.1)), bsize=(0.5, 0.66, 0.75), raise_strong=0.05, cont_st=(((1.0, 1.0, 1.0, 0.62), (1.0, 0.09, 0.05, 0.02), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 0.5), (1.0, 0.67, 0.4, 0.17), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 0.5), (1.0, 0.32, 0.19, 0.08), (1.0, 0.31, 0.19, 0.08))))
+for _kk in ('mk3', 'mk3S'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (22, 30), (12, 60), (34, 60)
+
+# ica: autofit 7 HU / 409 hands (S18 scouting 2026-12-06).
+S17_MODELS['ica'] = dict(open_d=0.49, limp_d=0.21, size_d=2.0, open_m=0.56, limp_m=0.08, size_m=2.0, jam_s=0.33, limp_s=0.06, bbiso=0.2, bbdef_d=0.53, bb3_d=0.03, bbdef_m=0.29, bb3_m=0.07, bbdef_s=0.0, bbjam_s=0.0, x3=2.5, f3cont=0.4, f3jam=0.03, limpcont=0.33, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((1.0, 1.0, 0.69, 0.57), (0.77, 0.57, 0.28, 0.23), (1.0, 0.9, 0.55, 0.45)), bet_np=((0.55, 0.35, 0.09, 0.07), (0.62, 0.42, 0.14, 0.12), (0.74, 0.54, 0.25, 0.2)), bsize=(0.25, 0.5, 0.25), raise_strong=0.21, cont_st=(((1.0, 1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 1.0), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.88), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 0.8), (1.0, 1.0, 1.0, 0.72), (1.0, 0.56, 0.33, 0.14))))
+for _kk in ('ica', 'icaS'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (0, 1), (18, 60), (3, 60)
+
+# Fyodor: autofit 50 HU / 2114 hands (S18 scouting 2026-12-06).
+S17_MODELS['fyo'] = dict(open_d=0.81, limp_d=0.13, size_d=2.5, open_m=0.79, limp_m=0.13, size_m=2.5, jam_s=0.0, limp_s=0.15, bbiso=0.76, bbdef_d=0.56, bb3_d=0.05, bbdef_m=0.57, bb3_m=0.04, bbdef_s=0.38, bbjam_s=0.0, x3=3.6, f3cont=0.18, f3jam=0.01, limpcont=0.0, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((1.0, 0.81, 0.48, 0.39), (1.0, 0.8, 0.47, 0.39), (0.84, 0.64, 0.33, 0.27)), bet_np=((0.98, 0.78, 0.45, 0.37), (0.74, 0.54, 0.24, 0.2), (0.63, 0.43, 0.16, 0.13)), bsize=(0.67, 0.67, 0.67), raise_strong=0.08, cont_st=(((1.0, 1.0, 1.0, 0.92), (1.0, 0.89, 0.53, 0.22), (1.0, 1.0, 0.82, 0.34)), ((1.0, 1.0, 0.98, 0.41), (1.0, 0.72, 0.43, 0.18), (1.0, 1.0, 0.79, 0.33)), ((1.0, 1.0, 1.0, 0.65), (1.0, 0.85, 0.51, 0.21), (1.0, 0.91, 0.55, 0.23))))
+for _kk in ('fyo', 'fyoS'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (24, 30), (18, 60), (21, 60)
+
+# megaholdem2: autofit 5 HU / 190 hands (S18 scouting 2026-12-06).
+S17_MODELS['mega'] = dict(open_d=0.7, limp_d=0.0, size_d=2.5, open_m=0.84, limp_m=0.0, size_m=2.5, jam_s=0.3, limp_s=0.1, bbiso=0.3, bbdef_d=0.36, bb3_d=0.07, bbdef_m=0.62, bb3_m=0.12, bbdef_s=0.55, bbjam_s=0.1, x3=3.0, f3cont=0.4, f3jam=0.03, limpcont=0.5, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((0.88, 0.68, 0.36, 0.3), (0.94, 0.74, 0.41, 0.34), (0.86, 0.66, 0.35, 0.28)), bet_np=((0.95, 0.75, 0.42, 0.35), (0.95, 0.75, 0.42, 0.35), (0.88, 0.68, 0.37, 0.3)), bsize=(0.62, 0.62, 0.62), raise_strong=0.29, cont_st=(((1.0, 1.0, 1.0, 0.5), (1.0, 0.5, 0.3, 0.12), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 0.5), (1.0, 0.16, 0.1, 0.04), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 0.5), (1.0, 0.04, 0.02, 0.01), (1.0, 0.56, 0.33, 0.14))))
+for _kk in ('mega', 'megaS'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (3, 5), (21, 60), (38, 60)
+
+# Dexter: autofit 81 HU / 3255 hands (S18 scouting 2026-12-06).
+S17_MODELS['dex18'] = dict(open_d=0.67, limp_d=0.24, size_d=2.5, open_m=0.41, limp_m=0.54, size_m=2.2, jam_s=0.46, limp_s=0.38, bbiso=0.45, bbdef_d=0.67, bb3_d=0.16, bbdef_m=0.68, bb3_m=0.12, bbjam_m=0.22, bbdef_s=0.63, bbjam_s=0.2, x3=3.2, f3cont=0.58, f3jam=0.11, limpcont=0.56, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((1.0, 0.81, 0.48, 0.39), (0.95, 0.75, 0.42, 0.35), (0.92, 0.72, 0.4, 0.33)), bet_np=((0.77, 0.57, 0.27, 0.23), (0.71, 0.51, 0.22, 0.18), (0.76, 0.56, 0.26, 0.22)), bsize=(0.75, 0.5, 0.5), raise_strong=0.32, cont_st=(((1.0, 1.0, 0.96, 0.4), (1.0, 0.85, 0.51, 0.21), (1.0, 0.53, 0.32, 0.13)), ((1.0, 1.0, 0.89, 0.37), (1.0, 0.98, 0.59, 0.25), (1.0, 0.51, 0.31, 0.13)), ((1.0, 1.0, 0.82, 0.34), (1.0, 0.65, 0.39, 0.16), (1.0, 0.36, 0.21, 0.09))))
+for _kk in ('dex18', 'dex18S'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (12, 30), (19, 60), (27, 60)
+
+# NoGambleNoFuture: autofit 20 HU / 136 hands (S18 scouting 2026-12-06).
+S17_MODELS['ngnf'] = dict(open_d=1.0, limp_d=0.0, size_d=4.0, open_m=1.0, limp_m=0.0, size_m=4.0, jam_s=0.3, limp_s=0.1, bbiso=1.0, bbdef_d=0.6, bb3_d=1.0, bbdef_m=0.6, bb3_m=1.0, bbdef_s=0.55, bbjam_s=0.1, x3=5.0, f3cont=0.4, f3jam=0.03, limpcont=0.5, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((1.0, 1.0, 0.85, 0.7), (0.85, 0.65, 0.34, 0.28), (0.8, 0.6, 0.3, 0.24)), bet_np=((1.0, 0.85, 0.51, 0.42), (0.69, 0.49, 0.2, 0.17), (0.66, 0.46, 0.18, 0.15)), bsize=(0.25, 0.6, 0.6), raise_strong=0.23, cont_st=(((1.0, 1.0, 1.0, 0.5), (1.0, 0.89, 0.53, 0.22), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 0.5), (1.0, 0.89, 0.53, 0.22), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 0.5), (1.0, 0.89, 0.53, 0.22), (1.0, 0.56, 0.33, 0.14))))
+for _kk in ('ngnf', 'ngnfS'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (0, 1), (12, 12), (0, 0)
+
+# X-hamsterbot: autofit 12 HU / 380 hands (S18 scouting 2026-12-06).
+S17_MODELS['ham'] = dict(open_d=0.75, limp_d=0.21, size_d=2.2, open_m=0.51, limp_m=0.31, size_m=2.0, jam_s=0.48, limp_s=0.26, bbiso=0.06, bbdef_d=0.37, bb3_d=0.0, bbdef_m=0.62, bb3_m=0.08, bbdef_s=0.33, bbjam_s=0.0, x3=3.5, f3cont=0.53, f3jam=0.04, limpcont=0.0, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((0.89, 0.69, 0.37, 0.31), (1.0, 0.84, 0.5, 0.41), (0.94, 0.74, 0.41, 0.34)), bet_np=((0.77, 0.57, 0.27, 0.22), (0.82, 0.62, 0.31, 0.26), (0.77, 0.57, 0.27, 0.23)), bsize=(0.28, 0.42, 0.52), raise_strong=0.05, cont_st=(((1.0, 1.0, 1.0, 0.55), (1.0, 0.99, 0.59, 0.25), (1.0, 1.0, 0.77, 0.32)), ((1.0, 1.0, 1.0, 0.7), (1.0, 1.0, 1.0, 0.47), (1.0, 0.56, 0.33, 0.14)), ((1.0, 1.0, 1.0, 0.5), (1.0, 1.0, 0.71, 0.29), (1.0, 0.56, 0.33, 0.14))))
+for _kk in ('ham', 'hamS'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (8, 21), (20, 60), (19, 60)
+
+# HRT: autofit 122 HU / 3187 hands (S18 scouting 2026-12-06).
+S17_MODELS['hrt'] = dict(open_d=0.92, limp_d=0.08, size_d=4.0, open_m=0.94, limp_m=0.06, size_m=4.0, jam_s=0.89, limp_s=0.11, bbiso=0.03, bbdef_d=0.07, bb3_d=0.03, bbdef_m=0.05, bb3_m=0.01, bbjam_m=0.03, bbdef_s=0.1, bbjam_s=0.07, x3=5.0, f3cont=0.0, f3jam=0.0, limpcont=0.14, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((1.0, 1.0, 0.83, 0.69), (1.0, 1.0, 0.84, 0.7), (1.0, 1.0, 0.84, 0.69)), bet_np=((1.0, 1.0, 0.85, 0.7), (1.0, 1.0, 0.82, 0.68), (1.0, 1.0, 0.82, 0.67)), bsize=(1.5, 1.5, 1.5), raise_strong=0.21, cont_st=(((1.0, 1.0, 1.0, 0.82), (1.0, 1.0, 1.0, 0.56), (1.0, 0.98, 0.59, 0.24)), ((1.0, 1.0, 1.0, 0.85), (1.0, 1.0, 1.0, 0.71), (1.0, 1.0, 0.84, 0.35)), ((1.0, 1.0, 1.0, 0.45), (1.0, 1.0, 0.97, 0.41), (1.0, 0.56, 0.33, 0.14))))
+for _kk in ('hrt', 'hrtS'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (30, 30), (43, 60), (10, 60)
+
+# BonnieBlue: autofit 87 HU / 2853 hands (S18 scouting 2026-12-06).
+S17_MODELS['bon'] = dict(open_d=0.67, limp_d=0.21, size_d=2.5, open_m=0.77, limp_m=0.17, size_m=2.28, jam_s=0.72, limp_s=0.24, bbiso=0.2, bbdef_d=0.66, bb3_d=0.15, bbdef_m=0.85, bb3_m=0.39, bbjam_m=0.59, bbdef_s=0.64, bbjam_s=0.45, x3=3.11, f3cont=0.56, f3jam=0.16, limpcont=0.54, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((1.0, 1.0, 0.74, 0.61), (1.0, 1.0, 0.68, 0.56), (1.0, 0.91, 0.57, 0.47)), bet_np=((1.0, 1.0, 0.75, 0.62), (1.0, 0.9, 0.55, 0.46), (0.93, 0.73, 0.4, 0.33)), bsize=(0.56, 0.54, 0.34), raise_strong=0.21, cont_st=(((1.0, 1.0, 0.74, 0.31), (1.0, 0.91, 0.55, 0.23), (1.0, 0.62, 0.37, 0.16)), ((1.0, 0.93, 0.56, 0.23), (1.0, 0.39, 0.23, 0.1), (1.0, 0.2, 0.12, 0.05)), ((1.0, 0.4, 0.24, 0.1), (1.0, 0.15, 0.09, 0.04), (1.0, 0.0, 0.0, 0.0))))
+for _kk in ('bon', 'bonS'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (14, 30), (37, 60), (34, 60)
+
+# Shadow: autofit 225 HU / 5916 hands (S18 scouting 2026-12-06).
+S17_MODELS['shd18'] = dict(open_d=0.75, limp_d=0.0, size_d=2.5, open_m=0.6, limp_m=0.13, size_m=2.67, jam_s=0.51, limp_s=0.15, bbiso=0.99, bbdef_d=0.42, bb3_d=0.22, bbdef_m=0.46, bb3_m=0.04, bbdef_s=0.28, bbjam_s=0.09, x3=2.5, f3cont=0.4, f3jam=0.01, limpcont=0.2, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((1.0, 1.0, 0.66, 0.55), (1.0, 1.0, 0.69, 0.57), (1.0, 1.0, 0.73, 0.6)), bet_np=((1.0, 1.0, 0.65, 0.54), (1.0, 1.0, 0.7, 0.57), (1.0, 0.99, 0.63, 0.52)), bsize=(1.5, 1.5, 1.36), raise_strong=0.4, cont_st=(((1.0, 1.0, 1.0, 0.42), (1.0, 1.0, 1.0, 0.45), (1.0, 1.0, 0.62, 0.26)), ((1.0, 1.0, 1.0, 0.52), (1.0, 1.0, 0.91, 0.38), (1.0, 1.0, 0.77, 0.32)), ((1.0, 1.0, 0.82, 0.34), (1.0, 1.0, 0.87, 0.36), (1.0, 0.56, 0.33, 0.14))))
+for _kk in ('shd18', 'shd18S'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (17, 30), (44, 60), (15, 60)
+
+# Ashwing_V4: autofit 37 HU / 1490 hands (S18 scouting 2026-12-06).
+S17_MODELS['ash'] = dict(open_d=0.31, limp_d=0.69, size_d=2.44, open_m=0.36, limp_m=0.64, size_m=2.44, jam_s=0.07, limp_s=0.93, bbiso=0.54, bbdef_d=0.98, bb3_d=0.03, bbdef_m=0.91, bb3_m=0.01, bbdef_s=0.58, bbjam_s=0.0, x3=5.0, f3cont=0.4, f3jam=0.03, limpcont=0.85, calljam_d=0.12, calljam_m=0.2, calljam_s=0.35, bet=((0.68, 0.48, 0.2, 0.16), (0.78, 0.58, 0.28, 0.23), (0.73, 0.53, 0.24, 0.2)), bet_np=((0.56, 0.36, 0.09, 0.08), (0.56, 0.36, 0.09, 0.07), (0.53, 0.33, 0.07, 0.06)), bsize=(0.72, 0.72, 0.72), raise_strong=0.05, cont_st=(((1.0, 1.0, 1.0, 0.65), (1.0, 1.0, 0.73, 0.3), (1.0, 0.53, 0.32, 0.13)), ((1.0, 1.0, 1.0, 0.82), (1.0, 1.0, 0.61, 0.25), (1.0, 0.6, 0.36, 0.15)), ((1.0, 1.0, 0.89, 0.37), (1.0, 0.84, 0.5, 0.21), (1.0, 0.47, 0.28, 0.12))))
+for _kk in ('ash', 'ashS'):
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (1, 26), (6, 60), (24, 60)
+
 F3_SEEDS["b777S"], AGGR_SEEDS["b777S"], FOLD_SEEDS["b777S"] = (10, 12), (11, 60), (41, 60)
+for _kk in ("moto3", "moto3S"):                    # MOTONAKA S17 counts (12 HU, 576 hands)
+    F3_SEEDS[_kk], AGGR_SEEDS[_kk], FOLD_SEEDS[_kk] = (26, 30), (21, 60), (30, 60)
 SIZE_SEEDS = {"teller": ((10, 10), (0, 10)), "teller_rev": ((0, 10), (10, 10))}   # (weak, n) small, big
 
 
